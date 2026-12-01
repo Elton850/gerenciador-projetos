@@ -7,6 +7,7 @@ const path = require('path');
 
 const APP_NAME = 'Gerenciador de Projetos';
 const BASE_PORT = 4317;
+const SHOW_FALLBACK_MS = 8000; // tempo máximo esperando a primeira pintura antes de mostrar a janela
 
 // Dados (projetos, conexões e auditoria): pasta "data" ao lado da pasta do aplicativo — a mesma usada
 // pelo modo web (iniciar.bat), então os dois modos enxergam os mesmos projetos.
@@ -19,7 +20,16 @@ let server = null;
 if (!app.requestSingleInstanceLock()) {
   app.quit(); // já existe uma janela aberta: ela é trazida para frente (evento abaixo)
 } else {
-  app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  app.on('second-instance', () => revealWindow());
+}
+
+// Mostra a janela mesmo que ela ainda esteja oculta (criada com show:false e sem ready-to-show) — senão o app fica
+// aberto sem janela e cada novo clique no atalho só encerra a segunda instância, parecendo que “não abre”.
+function revealWindow() {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  win.focus();
 }
 
 function freePort(start) {
@@ -57,6 +67,15 @@ function createWindow(port) {
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   win.once('ready-to-show', () => win.show());
+  // Rede de segurança: se a primeira pintura não vier (renderizador lento/travado), mostra a janela assim mesmo.
+  const showFallback = setTimeout(revealWindow, SHOW_FALLBACK_MS);
+  win.once('show', () => clearTimeout(showFallback));
+  // Renderizador caiu: recarrega a página em vez de deixar a janela em branco (ou oculta, se foi antes de aparecer).
+  win.webContents.on('render-process-gone', (_e, details) => {
+    if (details.reason === 'clean-exit' || !win || win.isDestroyed()) return;
+    win.webContents.reload();
+    revealWindow();
+  });
   const home = `http://localhost:${port}`;
   // Links externos abrem fora do app: sites/WhatsApp (https) no navegador padrão e e-mail (mailto:) no programa de e-mail.
   // Qualquer outro protocolo (file:, ms-*:, etc.) é ignorado.

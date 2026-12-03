@@ -572,3 +572,117 @@ test('API: RM sem linhas e sem cópia anterior não é erro (nada a gravar; vali
   const gi = path.join(out, 'ValidacaoCarga', '.gitignore');
   assert.ok(fs.existsSync(gi)); assert.match(fs.readFileSync(gi, 'utf8'), /^\*$/m, 'ignora tudo: dados do cliente nunca vão para um commit');
 });
+
+// ---------- Folha: TXT complementar na validação e análise qualitativa ----------
+test('Folha: as 13 validações são reconhecidas; chave do RM separa FALTA × DIVERGE; TXT = as mesmas linhas, só colunas da carga', () => {
+  const sys = C.systemOf('folha');
+  for (const t of sys.tables) {
+    assert.ok(Array.isArray(t.rmKey) && t.rmKey.includes('CHAPA') && !t.rmKey.includes('LOGID'), `${t.table}: chave do RM`);
+    for (const v of t.validations) {
+      const k = C.classifySql(v.sql, t);
+      assert.ok(k, `${t.table}: validação reconhecida`);
+      assert.ok(checkReadOnly(k.txt).ok, `${t.table}: TXT só leitura`);
+      assert.match(k.txt, new RegExp(`^SELECT \\[${C.sourceOf(v.sql)}\\]\\.\\*\\nFROM`), `${t.table}: só colunas da carga`);
+      assert.ok(C.refsColigada(v.sql, C.sourceOf(v.sql)), `${t.table}: compara a coligada da carga`);
+      if (k.diverge) { assert.ok(checkReadOnly(k.diverge).ok); assert.match(k.diverge, /OUTER APPLY[\s\S]*AND EXISTS \(SELECT 1 FROM \[\w+\] AS LV_RM WHERE/); }
+    }
+  }
+  // PFUFERIAS: a validação traz PFUFERIAS.CHAPA (do RM); o TXT não
+  const fer = sys.tables.find((t) => t.table === 'PFUFERIAS');
+  assert.ok(!/PFUFERIAS\.CHAPA\s*\n?FROM/.test(C.classifySql(fer.validations[0].sql, fer).txt));
+  // chave: PFFINANC separa pelo evento; valores comparados = qualitativos; PFDEPEND compara pelo nome (sem NRODEPEND) = sem separação
+  const fin = sys.tables.find((t) => t.table === 'PFFINANC');
+  const kf = C.classifySql(fin.validations[0].sql, fin);
+  assert.deepEqual([kf.split, kf.idCols, kf.valueCols], [true, ['CODCOLIGADA', 'CHAPA', 'ANOCOMP', 'MESCOMP', 'NROPERIODO', 'CODEVENTO'], ['DTPAGTO', 'REF', 'VALOR', 'VALORORIGINAL']]);
+  const dep = sys.tables.find((t) => t.table === 'PFDEPEND');
+  const kd = C.classifySql(dep.validations[0].sql, dep);
+  assert.deepEqual([kd.split, kd.diverge], [false, null]);
+  // o Educacional não compara a coligada da carga: nada muda nele
+  for (const t of C.systemOf('educacional').tables) for (const v of t.validations) assert.equal(C.refsColigada(v.sql, C.sourceOf(v.sql)), false, t.table);
+});
+
+test('Folha: carga sem CODCOLIGADA (ZMIGRA do Hop) — a coligada informada entra só no lugar da coluna da carga', () => {
+  const fin = C.systemOf('folha').tables.find((t) => t.table === 'PFFINANC');
+  const out = C.withoutColigada(fin.validations[0].sql, 'ZMIGRA_PFFINANC', 5);
+  assert.match(out, /ON 5 = PFFINANC\.CODCOLIGADA/);
+  assert.ok(!/ZMIGRA_PFFINANC\.CODCOLIGADA/.test(out));
+  assert.match(out, /PFFINANC\.CHAPA IS NULL/, 'a cópia do RM mantém as colunas');
+  assert.ok(checkReadOnly(out).ok);
+  assert.ok(C.classifySql(out, fin), 'a classificação funciona depois da troca');
+  assert.throws(() => C.withoutColigada(fin.validations[0].sql, 'ZMIGRA_PFFINANC', '1; DROP'), /Coligada inválida/);
+  assert.throws(() => C.withoutColigada(fin.validations[0].sql, 'X]; DROP', 1), /inválida/);
+});
+
+test('Folha: linha do TXT igual à do Apache Hop (conferido com os TXT entregues: inteiro, decimal "1.0", trim, vazio, aspas, CRLF)', () => {
+  assert.deepEqual([0, 1, 10, 30.5, 600, -2, 12345678, 0.0001].map(C.javaDouble), ['0.0', '1.0', '10.0', '30.5', '600.0', '-2.0', '1.2345678E7', '1.0E-4']);
+  const k = ['text', 'int', 'double', 'double', 'text', 'text', 'text'];
+  assert.deepEqual(C.folhaTxtLine([' 000001 ', 2011, 0, 1.5, null, '30,00', 'a;b"c'], k), { line: '000001;2011;0.0;1.5;;30,00;"a;b""c"\r\n', enclosed: 1 });
+  assert.equal(C.folhaTxtLine(['5'], ['int']).line, '5\r\n', 'bigint chega como texto');
+  assert.deepEqual(['nvarchar', 'varchar', 'int', 'bigint', 'decimal', 'float', 'datetime', 'bit', undefined].map(C.txtType), ['text', 'text', 'int', 'int', 'double', 'double', null, null, null]);
+  assert.deepEqual(C.folhaTxtName('ZMIGRA_PFHSTNDEP', 5), { folder: 'COL_5', file: 'PFHSTNDEP_COL_5.txt' });
+  assert.throws(() => C.folhaTxtName('ZMIGRA_X', 'a'), /Coligada inválida/);
+});
+
+test('API Folha: validar gera o TXT complementar por tabela; baixar um TXT, todos (ZIP) e o resumo; Educacional sem TXT', async () => {
+  const conn = store.data.connections[0];
+  const out = fs.mkdtempSync(path.join(tmp, 'saida-folha-'));
+  const lines = '900001;15032020 00:00:00;01;9.99.01\r\n900002;15032020 00:00:00;01;9.99.02\r\n'; // valores fictícios
+  const prev = db.runWorker;
+  db.runWorker = async (op, args, opts) => {
+    if (op !== 'tool:lv-validate' || !args.input.items.some((i) => i.folha)) return prev(op, args, opts);
+    sim.calls.push({ op, input: args.input });
+    return args.input.items.map((i) => {
+      const r = { label: i.label, source: i.source, carga: 10, missing: 2, file: null, scoped: false, coligadaFixa: 5, byColigada: [{ coligada: 5, carga: 10, missing: 2 }], sql: i.sql };
+      fs.mkdirSync(path.join(i.folha.dir, 'COL_5'), { recursive: true });
+      const rel = path.join('COL_5', `${i.source.replace(/^ZMIGRA_/, '')}_COL_5.txt`);
+      fs.writeFileSync(path.join(i.folha.dir, rel), lines);
+      r.complement = { files: [{ coligada: 5, rel, lines: 2 }], lines: 2, enclosed: 0, split: true, idCols: ['CODCOLIGADA', 'CHAPA', 'DTMUDANCA'], diverge: i.label === 'PFHSTSEC' ? 1 : 0, divergeFile: null };
+      return r;
+    });
+  };
+  try {
+    const j = await waitJob((await api('POST', `${B}/validate`, { system: 'folha', connectionId: conn.id, database: 'BASE_TESTE', tables: ['PFHSTSEC', 'PFHSTFCO'], coligadas: '5', outDir: out })).json.jobId);
+    assert.equal(j.status, 'done', JSON.stringify(j.error));
+    const items = sim.calls.filter((x) => x.op === 'tool:lv-validate').at(-1).input.items;
+    assert.deepEqual(items.map((i) => i.folha.rmKey), [['CODCOLIGADA', 'CHAPA', 'DTMUDANCA'], ['CODCOLIGADA', 'CHAPA', 'DTMUDANCA']]);
+    assert.ok(items.every((i) => i.folha.dir === path.join(j.result.dir, 'COMPLEMENTO')), 'TXT dentro da pasta da execução');
+    // baixar: pelo índice (nunca caminho), conteúdo intacto, nome do arquivo do Hop
+    const r0 = await fetch(`${base}${B}/jobs/${j.id}/txt/0`);
+    assert.equal(r0.status, 200);
+    assert.match(r0.headers.get('content-disposition'), /PFHSTFCO_COL_5\.txt/, 'ordem do modelo: PFHSTFCO antes de PFHSTSEC');
+    assert.equal(Buffer.from(await r0.arrayBuffer()).toString('utf8'), lines);
+    assert.equal((await fetch(`${base}${B}/jobs/${j.id}/txt/9`)).status, 404);
+    assert.equal((await fetch(`${base}${B}/jobs/${j.id}/txt/..%2F..%2FRESUMO.txt`)).status, 404, 'nada fora da lista do trabalho');
+    const z = await fetch(`${base}${B}/jobs/${j.id}/txt.zip`);
+    assert.equal(z.status, 200);
+    const zip = await require('jszip').loadAsync(Buffer.from(await z.arrayBuffer()));
+    assert.deepEqual(Object.keys(zip.files).filter((n) => !zip.files[n].dir).sort(), ['COL_5/PFHSTFCO_COL_5.txt', 'COL_5/PFHSTSEC_COL_5.txt', 'RESUMO.txt']);
+    const resumo = fs.readFileSync(path.join(j.result.dir, 'RESUMO.txt'), 'utf8');
+    assert.match(resumo, /COMPLEMENTO — TXT para importar no RM/);
+    assert.match(resumo, /PFHSTSEC\s+COL_5[\\/]PFHSTSEC_COL_5\.txt\s+2\s+1/);
+    assert.match(resumo, /tratada como coligada 5/);
+    assert.match(fs.readFileSync(path.join(process.env.GP_DATA_DIR, 'audit.log'), 'utf8'), /lv-txt-baixado/);
+    // Educacional: validação sem TXT (o complemento dele continua pelos TXT do Hop)
+    const e = await waitJob((await api('POST', `${B}/validate`, { system: 'educacional', connectionId: conn.id, database: 'BASE_TESTE', tables: ['STURMA'], outDir: out })).json.jobId);
+    assert.equal(e.status, 'done');
+    assert.ok(sim.calls.filter((x) => x.op === 'tool:lv-validate').at(-1).input.items.every((i) => !i.folha));
+    assert.equal((await fetch(`${base}${B}/jobs/${e.id}/txt.zip`)).status, 404);
+  } finally { db.runWorker = prev; }
+  const st = (await api('GET', `${B}/state`)).json.systems;
+  assert.deepEqual(st.map((s) => [s.id, s.complementInValidation]), [['educacional', false], ['folha', true]]);
+});
+
+test('Folha: ordem do TXT = a dos pipelines do Hop, só com as colunas que a carga tem (sem CODCOLIGADA no padrão do Hop)', () => {
+  const sys = C.systemOf('folha');
+  for (const t of sys.tables) assert.ok(t.txtOrder.length >= 2 && t.txtOrder[0].col === 'CODCOLIGADA', t.table);
+  const fer = sys.tables.find((t) => t.table === 'PFUFERIAS');
+  const cols = ['CHAPA', 'Data final do período aquisitivo', 'Indicativo de período aquisitivo aberto', 'X'];
+  assert.equal(C.txtOrderSql(fer.txtOrder, cols), 'ORDER BY [CHAPA], [Indicativo de período aquisitivo aberto] DESC, [Data final do período aquisitivo]');
+  assert.equal(C.txtOrderSql(fer.txtOrder, ['CODCOLIGADA', ...cols]).startsWith('ORDER BY [CODCOLIGADA], [CHAPA]'), true);
+  const sal = sys.tables.find((t) => t.table === 'PFHSTSAL');
+  assert.equal(C.txtOrderSql(sal.txtOrder, ['Chapa', 'Valor atual do salário']), "ORDER BY [Chapa], CAST(REPLACE([Valor atual do salário], ',', '.') AS FLOAT)", 'nome real da coluna (sem caixa) e a expressão do pipeline');
+  assert.equal(C.txtOrderSql(sal.txtOrder, ['OUTRA']), '');
+  const k = C.classifySql(sal.validations[0].sql, sal, { orderBy: C.txtOrderSql(sal.txtOrder, ['Chapa', 'Valor atual do salário']) });
+  assert.match(k.txt, /\nORDER BY \[Chapa\], CAST\(REPLACE\(\[Valor atual do salário\], ',', '\.'\) AS FLOAT\)$/);
+  assert.ok(checkReadOnly(k.txt).ok);
+});

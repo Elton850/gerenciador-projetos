@@ -10,6 +10,7 @@
 // falhar (driver/servidor que não aceite), a transação é desfeita e a tabela é gravada de novo pelo INSERT em lotes (plano B).
 'use strict';
 const fs = require('fs');
+const path = require('path');
 const { checkReadOnly } = require('../db-explorer/readonly');
 const C = require('./catalog'); // regras puras (filtro de coligada na validação)
 
@@ -162,10 +163,84 @@ async function replace(core, conn, password, { table, rowsFile, allowed, forceIn
   });
 }
 
+// Folha: grava o TXT complementar com as linhas de `sql` (= as da validação, só colunas da carga) no layout do Hop, um arquivo por
+// coligada (COL_<n>\<TABELA>_COL_<n>.txt). Coligada de cada linha: a coluna CODCOLIGADA da carga ou, sem ela, a informada (fixed).
+// Devolve { files: [{ coligada, rel, lines }], lines, enclosed } ou { error } (tipo sem conversão conferida, coligada inválida).
+function streamToTxt(req, sql, dir, source, fixed) {
+  return new Promise((resolve, reject) => {
+    const outs = new Map(); let cols = null; let kinds = null; let colIdx = -1; let lines = 0; let enclosed = 0; let failed = null; let stop = null;
+    const fileOf = (c) => {
+      if (!outs.has(c)) {
+        const n = C.folhaTxtName(source, c);
+        fs.mkdirSync(path.join(dir, n.folder), { recursive: true });
+        const rel = path.join(n.folder, n.file);
+        outs.set(c, { rel, lines: 0, out: fs.createWriteStream(path.join(dir, rel)) }); // UTF-8 sem BOM, como o Hop
+      }
+      return outs.get(c);
+    };
+    req.stream = true; req.arrayRowMode = true;
+    req.on('recordset', (meta) => {
+      const list = Array.isArray(meta) ? meta : Object.values(meta).sort((a, b) => a.index - b.index);
+      colIdx = list.findIndex((c) => String(c.name).toUpperCase() === 'CODCOLIGADA');
+      cols = list.map((c, i) => ({ i, name: c.name, kind: C.txtType(c.type && c.type.declaration), type: c.type && c.type.declaration })).filter((c) => c.i !== colIdx);
+      const bad = cols.filter((c) => !c.kind);
+      if (bad.length) { stop = `coluna(s) de tipo sem conversão conferida com o Hop: ${bad.map((c) => `${c.name} (${c.type})`).join(', ')} — gere a ZMIGRA com essas colunas em texto`; req.cancel(); }
+      kinds = cols.map((c) => c.kind);
+      if (colIdx < 0 && fixed === null) { stop = 'a carga não tem CODCOLIGADA e nenhuma coligada foi informada'; req.cancel(); }
+    });
+    req.on('row', (r) => {
+      if (stop) return;
+      const c = colIdx >= 0 ? Number(String(r[colIdx]).trim()) : fixed;
+      if (!Number.isInteger(c) || c < 0 || c > 32767) { stop = `linha com CODCOLIGADA inválida («${r[colIdx]}»)`; req.cancel(); return; }
+      const t = C.folhaTxtLine(cols.map((x) => r[x.i]), kinds);
+      const f = fileOf(c); f.out.write(t.line); f.lines++; lines++; enclosed += t.enclosed;
+    });
+    req.on('error', (e) => { if (!stop) failed = e; });
+    req.on('done', () => {
+      const list = [...outs.entries()];
+      Promise.all(list.map(([, f]) => new Promise((ok) => f.out.end(ok)))).then(() => {
+        if (stop || failed) { for (const [, f] of list) fs.rmSync(path.join(dir, f.rel), { force: true }); }
+        if (failed) return reject(failed);
+        if (stop) return resolve({ error: stop, files: [], lines: 0, enclosed: 0 });
+        resolve({ files: list.map(([c, f]) => ({ coligada: c, rel: f.rel, lines: f.lines })).sort((a, b) => a.coligada - b.coligada), lines, enclosed });
+      });
+    });
+    req.query(sql);
+  });
+}
+
+// Folha, depois da validação (ranSql = a consulta que rodou, com coligada): TXT complementar com as MESMAS linhas e a análise de
+// divergência. O TXT só fica se tiver exatamente o número de linhas da validação (senão é apagado e o motivo vai para o resultado).
+async function folhaComplement(req, it, ranSql, src, expected, fixed) {
+  // ordem das linhas = a dos pipelines do Hop, com os nomes reais das colunas da carga (sem CODCOLIGADA, quando ela não existe)
+  const cols = (await req().input('t', `[dbo].${q(src)}`).query("SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(@t, 'U') ORDER BY column_id")).recordset.map((r) => r.name);
+  const orderBy = C.txtOrderSql(it.folha.txtOrder, cols);
+  const cls = it.rmEmpty ? { txt: orderBy ? `${ranSql}\n${orderBy}` : ranSql, diverge: null, split: false, idCols: [] } : C.classifySql(ranSql, { rmKey: it.folha.rmKey }, { orderBy });
+  if (!cls) return { error: 'TXT não gerado: a consulta de validação está fora do formato esperado (SELECT … LEFT JOIN … WHERE).' };
+  C.checkSelect(cls.txt);
+  const t = await streamToTxt(req(), cls.txt, it.folha.dir, src, fixed);
+  if (t.error) return { error: `TXT não gerado: ${t.error}.` };
+  if (t.lines !== expected) {
+    for (const f of t.files) fs.rmSync(path.join(it.folha.dir, f.rel), { force: true });
+    return { error: `TXT não gerado: a consulta do TXT trouxe ${t.lines} linha(s) e a validação ${expected}.` };
+  }
+  const out = { files: t.files, lines: t.lines, enclosed: t.enclosed, split: cls.split, idCols: cls.idCols, diverge: null, divergeFile: null };
+  if (cls.diverge) {
+    const file = path.join(path.dirname(it.file), path.basename(it.file).replace(/^NAO_SUBIU_/, 'DIVERGE_'));
+    const d = await streamToCsv(req(), cls.diverge, file);
+    if (!d.rows) fs.rmSync(file, { force: true });
+    out.diverge = d.rows; out.divergeFile = d.rows ? file : null;
+  }
+  return out;
+}
+
 // Validações embutidas (só leitura): por consulta, a contagem da carga e as linhas que não estão no RM (gravadas em CSV).
 // coligadas: só as linhas da carga dessas coligadas contam (quando a carga tem CODCOLIGADA), com a quebra por coligada.
+// Carga SEM a coluna CODCOLIGADA (padrão das ZMIGRA do Hop) e validação que a usa (Folha): a carga é de UMA coligada — a informada
+// na tela entra no lugar de <carga>.CODCOLIGADA; sem coligada ou com mais de uma, a validação não roda (erro claro).
 // item.rmEmpty: o RM não tem linhas da tabela nas coligadas → toda a carga delas "não subiu" (não compara com cópia antiga).
 // item.skip: a tabela do RM não foi atualizada nesta execução → não valida (a cópia na base é de outra hora).
+// item.folha = { rmKey, dir }: além do CSV, grava o TXT complementar (as MESMAS linhas, layout do Hop) e a análise DIVERGE_<tabela>.csv.
 async function validate(core, conn, password, { items, coligadas = null }, { progress }) {
   return readTx(core, conn, password, async (req) => {
     const out = [];
@@ -179,8 +254,16 @@ async function validate(core, conn, password, { items, coligadas = null }, { pro
         const total = await countOf(req, src);
         if (total === null) out.push({ label: it.label, source: it.source, error: `Tabela da carga ${it.source} não existe na base.` });
         else {
-          const scoped = !!(coligadas && coligadas.length) && (await req().input('t', `[dbo].${q(src)}`).query("SELECT COL_LENGTH(@t, 'CODCOLIGADA') AS l")).recordset[0].l !== null;
-          const sql = it.rmEmpty ? C.allRowsSql(src, scoped ? coligadas : null) : scoped ? C.scopeValidation(chk.sql, src, coligadas) : chk.sql;
+          const hasCol = (await req().input('t', `[dbo].${q(src)}`).query("SELECT COL_LENGTH(@t, 'CODCOLIGADA') AS l")).recordset[0].l !== null;
+          const scoped = !!(coligadas && coligadas.length) && hasCol;
+          // carga sem CODCOLIGADA (Hop) e validação que compara a coligada da carga: só com UMA coligada informada
+          let model = chk.sql; let fixed = null;
+          if (!hasCol && C.refsColigada(model, src)) {
+            if (!coligadas || coligadas.length !== 1) throw new Error(`A carga ${src} não tem a coluna CODCOLIGADA (padrão das ZMIGRA geradas pelo Hop): informe UMA coligada para validar.`);
+            fixed = coligadas[0];
+            model = C.withoutColigada(model, src, fixed);
+          }
+          const sql = it.rmEmpty ? C.allRowsSql(src, scoped ? coligadas : null) : scoped ? C.scopeValidation(model, src, coligadas) : model;
           const chk2 = checkReadOnly(sql);
           if (!chk2.ok) throw new Error(`Validação ${it.label} bloqueada: ${chk2.errors.join(' ')}`);
           let carga = total; let byColigada = null;
@@ -190,11 +273,14 @@ async function validate(core, conn, password, { items, coligadas = null }, { pro
             carga = g.reduce((s, x) => s + Number(x.n), 0);
             byColigada = coligadas.map((c) => ({ coligada: c, carga: byC[c] || 0, missing: 0 }));
           }
+          if (fixed !== null) byColigada = [{ coligada: fixed, carga: total, missing: 0 }];
           const r = await streamToCsv(req(), chk2.sql, it.file);
           if (!r.rows) fs.rmSync(it.file, { force: true });
-          if (byColigada) for (const b of byColigada) b.missing = r.byColigada[b.coligada] || 0;
+          if (byColigada) for (const b of byColigada) b.missing = fixed !== null ? r.rows : r.byColigada[b.coligada] || 0;
           // sql = exatamente o que rodou (com o filtro de coligadas), para o usuário repetir no SSMS
-          out.push({ label: it.label, source: it.source, carga, missing: r.rows, file: r.rows ? it.file : null, scoped, byColigada, rmEmpty: !!it.rmEmpty, cargaTotal: total, sql: chk2.sql });
+          const res = { label: it.label, source: it.source, carga, missing: r.rows, file: r.rows ? it.file : null, scoped, byColigada, rmEmpty: !!it.rmEmpty, cargaTotal: total, sql: chk2.sql, coligadaFixa: fixed };
+          if (it.folha && r.rows) res.complement = await folhaComplement(req, it, chk2.sql, src, r.rows, fixed);
+          out.push(res);
         }
       } catch (e) {
         fs.rmSync(it.file, { force: true });

@@ -2,7 +2,7 @@
 // fluxo real da API e do processo-filho: conexão cadastrada (Windows) → conexão do RM → conferir → executar (consulta temporária
 // criada/executada/apagada no RM simulado; cópia CSV da tabela atual; substituição em transação) → validar → só validar →
 // complemento; e as travas: RM devolvendo 0 linhas não substitui tabela com dados. Cria o banco descartável GP_LV_TESTE e apaga só ele.
-// Uso: node scripts/e2e-lv-local.js
+// Uso: node scripts/e2e-lv-local.js   (instância nomeada: GP_E2E_SQL_SERVER=.SQL2022 node scripts/e2e-lv-local.js)
 'use strict';
 const fs = require('fs');
 const os = require('os');
@@ -10,6 +10,8 @@ const path = require('path');
 const assert = require('node:assert/strict');
 
 const DBN = 'GP_LV_TESTE';
+const SERVER = process.env.GP_E2E_SQL_SERVER || 'localhost'; // só servidor local (loopback): nunca produção
+if (!require('../src/db-core').isLoopback(SERVER)) throw new Error(`GP_E2E_SQL_SERVER tem de ser local: ${SERVER}`);
 const PORT = 4392;
 const RM_PORT = 4393;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gp-e2e-lv-'));
@@ -20,7 +22,7 @@ const sql = require('mssql/msnodesqlv8');
 const { app } = require('../server');
 const { createFakeRm } = require('../test/fake-rm');
 
-const pool = (database) => new sql.ConnectionPool({ connectionString: `Driver={ODBC Driver 17 for SQL Server};Server=localhost;Database=${database};Trusted_Connection=Yes;TrustServerCertificate=Yes;` });
+const pool = (database) => new sql.ConnectionPool({ connectionString: `Driver={ODBC Driver 17 for SQL Server};Server=${SERVER};Database=${database};Trusted_Connection=Yes;TrustServerCertificate=Yes;` });
 async function q(database, query) { const p = pool(database); await p.connect(); try { return (await p.request().batch(query)).recordset; } finally { await p.close(); } }
 const drop = () => q('master', `IF DB_ID('${DBN}') IS NOT NULL BEGIN ALTER DATABASE [${DBN}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${DBN}] END`);
 
@@ -46,7 +48,7 @@ async function waitJob(id) { for (let i = 0; i < 600; i++) { const j = ok(await 
     ];
     fake.rows['ZMV.SALUNO'] = []; // RM devolve 0 linhas: não pode substituir a SALUNO (que tem dados)
 
-    const conn = ok(await api('POST', '/api/connections', { name: 'Local (teste)', env: 'local', server: 'localhost', auth: 'windows', database: DBN }));
+    const conn = ok(await api('POST', '/api/connections', { name: 'Local (teste)', env: 'local', server: SERVER, auth: 'windows', database: DBN }));
     const rm = ok(await api('POST', `${B}/rm`, { name: 'RM simulado', url: `http://127.0.0.1:${RM_PORT}`, user: 'integracao', password: 'senha-ficticia' }));
     assert.equal(ok(await api('POST', `${B}/rm/${rm.id}/test`)).ok, true);
     const bt = ok(await api('POST', `${B}/base/test`, { connectionId: conn.id, database: DBN }));
@@ -82,7 +84,7 @@ async function waitJob(id) { for (let i = 0; i < 600; i++) { const j = ok(await 
     // "Copiar SQL": o texto roda como no SSMS (USE + GO, via sqlcmd) e devolve as mesmas linhas que a ferramenta contou
     assert.match(v.sqlText, new RegExp(`USE \\[${DBN}\\];`));
     const sqlFile = path.join(tmp, 'copiado.sql'); fs.writeFileSync(sqlFile, v.sqlText);
-    const outSql = require('child_process').execFileSync('sqlcmd', ['-S', 'localhost', '-E', '-C', '-b', '-h', '-1', '-W', '-s', ';', '-i', sqlFile], { encoding: 'utf8' });
+    const outSql = require('child_process').execFileSync('sqlcmd', ['-S', SERVER, '-E', '-C', '-b', '-h', '-1', '-W', '-s', ';', '-i', sqlFile], { encoding: 'utf8' });
     const linhas = outSql.split(/\r?\n/).filter((l) => l.trim() && !/linhas? afetadas|rows? affected|Changed database context|contexto do banco/i.test(l));
     assert.equal(linhas.length, v.missing, `SQL copiado devolveu ${linhas.length} linha(s):\n${outSql}`);
     assert.ok(fs.existsSync(path.join(job.result.dir, 'CONSULTAS_VALIDACAO.sql')));

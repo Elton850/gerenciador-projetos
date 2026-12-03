@@ -3,13 +3,31 @@
 // Oracle), datas tratadas na base (CAST(LEFT(col, 10) AS DATE)) e valor convertido aceitando vazio dos dois lados
 // (A = B OR (A IS NULL AND B IS NULL)) nas validações. Parâmetro: {{CODCOLIGADA}}.
 // TABLES: ordem do arquivo de origem. rmSql roda NO RM (consulta temporária, sistema P); validations rodam NA BASE DE MIGRAÇÃO (só
-// leitura) e devolvem as linhas da carga (ZMIGRA_*) que não estão na cópia do RM. COMPLEMENT: vazio (não há chaves de TXT da Folha).
+// leitura) e devolvem as linhas da carga (ZMIGRA_*) que não estão na cópia do RM. rmKey: chave primária da tabela no RM (sem LOGID),
+// separa FALTA × DIVERGE. txtOrder: ordem das linhas no TXT, a dos pipelines do Hop. COMPLEMENT: vazio — na Folha o TXT complementar sai das próprias linhas da ZMIGRA (catalog.folhaTxtLine),
+// porque o TXT do Hop é a ZMIGRA inteira, coluna por coluna (conferido byte a byte com os TXT entregues).
 'use strict';
 
 const TABLES = [
   {
     "table": "PFDEPEND",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  NOME,\n  NRODEPEND,\n  CPF,\n  DTNASCIMENTO\nFROM PFDEPEND\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "NRODEPEND"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "col": "Nº do Dependente"
+      }
+    ],
     "validations": [
       {
         "label": "PFDEPEND",
@@ -21,6 +39,26 @@ const TABLES = [
   {
     "table": "PFUFERIAS",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  FIMPERAQUIS,\n  INICIOPERAQUIS,\n  PERIODOABERTO\nFROM PFUFERIAS\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "FIMPERAQUIS"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "col": "Indicativo de período aquisitivo aberto",
+        "desc": true
+      },
+      {
+        "col": "Data final do período aquisitivo"
+      }
+    ],
     "validations": [
       {
         "label": "PFUFERIAS",
@@ -32,6 +70,23 @@ const TABLES = [
   {
     "table": "PFUFERIASPER",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  FIMPERAQUIS,\n  DATAPAGTO,\n  DATAINICIO,\n  DATAFIM,\n  DATAAVISO\nFROM PFUFERIASPER\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "FIMPERAQUIS",
+      "DATAPAGTO"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "col": "Data final do período aquisitivo"
+      }
+    ],
     "validations": [
       {
         "label": "PFUFERIASPER",
@@ -43,6 +98,23 @@ const TABLES = [
   {
     "table": "PFUFERIASRECIBO",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  FIMPERAQUIS,\n  DATAPAGTO,\n  IRRF,\n  BASEIRRF,\n  LIQUIDO\nFROM PFUFERIASRECIBO\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "FIMPERAQUIS",
+      "DATAPAGTO"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "col": "Data final do período aquisitivo"
+      }
+    ],
     "validations": [
       {
         "label": "PFUFERIASRECIBO",
@@ -54,6 +126,27 @@ const TABLES = [
   {
     "table": "PFUFERIASVERBAS",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  FIMPERAQUIS,\n  DATAPAGTO,\n  CODEVENTO,\n  REF,\n  VALOR\nFROM PFUFERIASVERBAS\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "FIMPERAQUIS",
+      "DATAPAGTO",
+      "CODEVENTO"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "col": "Data final do período aquisitivo"
+      },
+      {
+        "col": "CODEVENTO"
+      }
+    ],
     "validations": [
       {
         "label": "PFUFERIASVERBAS",
@@ -65,6 +158,24 @@ const TABLES = [
   {
     "table": "PFHSTSAL",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DTMUDANCA,\n  MOTIVO,\n  SALARIO\nFROM PFHSTSAL\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "DTMUDANCA",
+      "NROSALARIO"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "expr": "CAST(REPLACE([Valor atual do salário], ',', '.') AS FLOAT)",
+        "col": "Valor atual do salário"
+      }
+    ],
     "validations": [
       {
         "label": "PFHSTSAL",
@@ -76,6 +187,22 @@ const TABLES = [
   {
     "table": "PFHSTFCO",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DTMUDANCA,\n  MOTIVO,\n  CODFUNCAO\nFROM PFHSTFCO\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "DTMUDANCA"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "col": "Data da Mudança (ddmmaaaa hh:mm:ss)"
+      }
+    ],
     "validations": [
       {
         "label": "PFHSTFCO",
@@ -87,6 +214,22 @@ const TABLES = [
   {
     "table": "PFHSTSEC",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DTMUDANCA,\n  MOTIVO,\n  CODSECAO\nFROM PFHSTSEC\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "DTMUDANCA"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "col": "Data da Mudança (ddmmaaaa hh:mm:ss)"
+      }
+    ],
     "validations": [
       {
         "label": "PFHSTSEC",
@@ -98,6 +241,22 @@ const TABLES = [
   {
     "table": "PFHSTSIT",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DATAMUDANCA,\n  MOTIVO,\n  NOVASITUACAO\nFROM PFHSTSIT\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "DATAMUDANCA"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "col": "DATAMUDANCA"
+      }
+    ],
     "validations": [
       {
         "label": "PFHSTSIT",
@@ -109,6 +268,22 @@ const TABLES = [
   {
     "table": "PFHSTCSD",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DTCONTRIBUICAO,\n  CODSINDICATO\nFROM PFHSTCSD\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "DTCONTRIBUICAO"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "col": "Data de contribuição"
+      }
+    ],
     "validations": [
       {
         "label": "PFHSTCSD",
@@ -120,12 +295,44 @@ const TABLES = [
   {
     "table": "PFHSTNDP",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DTMUDANCA,\n  NRODEPENDIRRF,\n  NRODEPENDSALFAM\nFROM PFHSTNDP\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "DTMUDANCA"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "col": "Data de mudança (ddmmaaaa hh:mm:ss)"
+      }
+    ],
     "validations": [],
     "title": "HISTORIO DE NÚMERO DE DEPENDENTES"
   },
   {
     "table": "PFHSTAFT",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DTINICIO,\n  DTFINAL,\n  TIPO,\n  MOTIVO\nFROM PFHSTAFT\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "DTINICIO"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "col": "Data de início"
+      }
+    ],
     "validations": [
       {
         "label": "PFHSTAFT",
@@ -137,6 +344,30 @@ const TABLES = [
   {
     "table": "PFPERFF",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  ANOCOMP,\n  MESCOMP,\n  NROPERIODO,\n  BASEINSS,\n  BASEIRRF,\n  BASEFGTS\nFROM PFPERFF\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "ANOCOMP",
+      "MESCOMP",
+      "NROPERIODO"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "col": "ANOCOMP"
+      },
+      {
+        "col": "MESCOMP"
+      },
+      {
+        "col": "NROPERIODO"
+      }
+    ],
     "validations": [
       {
         "label": "PFPERFF",
@@ -148,6 +379,34 @@ const TABLES = [
   {
     "table": "PFFINANC",
     "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  ANOCOMP,\n  MESCOMP,\n  NROPERIODO,\n  CODEVENTO,\n  DTPAGTO,\n  REF,\n  VALOR,\n  VALORORIGINAL\nFROM PFFINANC\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
+    "rmKey": [
+      "CODCOLIGADA",
+      "CHAPA",
+      "ANOCOMP",
+      "MESCOMP",
+      "NROPERIODO",
+      "CODEVENTO"
+    ],
+    "txtOrder": [
+      {
+        "col": "CODCOLIGADA"
+      },
+      {
+        "col": "CHAPA"
+      },
+      {
+        "col": "Ano de Competência"
+      },
+      {
+        "col": "Mês de Competência"
+      },
+      {
+        "col": "Número do Período"
+      },
+      {
+        "col": "Código do Evento"
+      }
+    ],
     "validations": [
       {
         "label": "PFFINANC",

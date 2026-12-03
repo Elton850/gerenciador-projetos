@@ -68,10 +68,45 @@ function adaptValidation(sql, table) {
     .replace(/[ \t]+$/gm, '').replace(/\t/g, ' ');
 }
 
+// Chave primária de cada tabela NO RM, lida do dicionário de um RM real (CorporeRM: sys.indexes, is_primary_key) em 03/12/2026, sem
+// LOGID (coluna técnica do RM, não vem da carga). Usada para separar o "não subiu" em FALTA (a chave não existe no RM → vai para o TXT
+// complementar) e DIVERGE (a chave existe, outro campo comparado difere → análise, nunca vai para o TXT, para não duplicar no RM).
+const RM_KEYS = {
+  PFDEPEND: ['CODCOLIGADA', 'CHAPA', 'NRODEPEND'], PFUFERIAS: ['CODCOLIGADA', 'CHAPA', 'FIMPERAQUIS'],
+  PFUFERIASPER: ['CODCOLIGADA', 'CHAPA', 'FIMPERAQUIS', 'DATAPAGTO'], PFUFERIASRECIBO: ['CODCOLIGADA', 'CHAPA', 'FIMPERAQUIS', 'DATAPAGTO'],
+  PFUFERIASVERBAS: ['CODCOLIGADA', 'CHAPA', 'FIMPERAQUIS', 'DATAPAGTO', 'CODEVENTO'], PFHSTSAL: ['CODCOLIGADA', 'CHAPA', 'DTMUDANCA', 'NROSALARIO'],
+  PFHSTFCO: ['CODCOLIGADA', 'CHAPA', 'DTMUDANCA'], PFHSTSEC: ['CODCOLIGADA', 'CHAPA', 'DTMUDANCA'], PFHSTSIT: ['CODCOLIGADA', 'CHAPA', 'DATAMUDANCA'],
+  PFHSTCSD: ['CODCOLIGADA', 'CHAPA', 'DTCONTRIBUICAO'], PFHSTNDP: ['CODCOLIGADA', 'CHAPA', 'DTMUDANCA'], PFHSTAFT: ['CODCOLIGADA', 'CHAPA', 'DTINICIO'],
+  PFPERFF: ['CODCOLIGADA', 'CHAPA', 'ANOCOMP', 'MESCOMP', 'NROPERIODO'], PFFINANC: ['CODCOLIGADA', 'CHAPA', 'ANOCOMP', 'MESCOMP', 'NROPERIODO', 'CODEVENTO'],
+};
+
+// Ordem das linhas no TXT, a mesma dos pipelines de entregáveis da Folha no Hop (MIGRACAO\PIPELINES\ENTREGAVEIS\*.hpl: passo
+// "Sort rows" e, na PFHSTSAL, o ORDER BY do Table input), lida em 03/12/2026. Coluna da carga (nome da ZMIGRA); "desc" = decrescente;
+// "expr" = expressão fixa do pipeline. Na geração do TXT entram só as colunas que existem na ZMIGRA (sem CODCOLIGADA, no padrão do Hop).
+const TXT_ORDER = {
+  PFDEPEND: ['CODCOLIGADA', 'CHAPA', 'Nº do Dependente'],
+  PFUFERIAS: ['CODCOLIGADA', 'CHAPA', { col: 'Indicativo de período aquisitivo aberto', desc: true }, 'Data final do período aquisitivo'],
+  PFUFERIASPER: ['CODCOLIGADA', 'CHAPA', 'Data final do período aquisitivo'],
+  PFUFERIASRECIBO: ['CODCOLIGADA', 'CHAPA', 'Data final do período aquisitivo'],
+  PFUFERIASVERBAS: ['CODCOLIGADA', 'CHAPA', 'Data final do período aquisitivo', 'CODEVENTO'],
+  PFHSTSAL: ['CODCOLIGADA', 'CHAPA', { expr: "CAST(REPLACE([Valor atual do salário], ',', '.') AS FLOAT)", col: 'Valor atual do salário' }],
+  PFHSTFCO: ['CODCOLIGADA', 'CHAPA', 'Data da Mudança (ddmmaaaa hh:mm:ss)'],
+  PFHSTSEC: ['CODCOLIGADA', 'CHAPA', 'Data da Mudança (ddmmaaaa hh:mm:ss)'],
+  PFHSTSIT: ['CODCOLIGADA', 'CHAPA', 'DATAMUDANCA'],
+  PFHSTCSD: ['CODCOLIGADA', 'CHAPA', 'Data de contribuição'],
+  PFHSTNDP: ['CODCOLIGADA', 'CHAPA', 'Data de mudança (ddmmaaaa hh:mm:ss)'],
+  PFHSTAFT: ['CODCOLIGADA', 'CHAPA', 'Data de início'],
+  PFPERFF: ['CODCOLIGADA', 'CHAPA', 'ANOCOMP', 'MESCOMP', 'NROPERIODO'],
+  PFFINANC: ['CODCOLIGADA', 'CHAPA', 'Ano de Competência', 'Mês de Competência', 'Número do Período', 'Código do Evento'],
+};
+const orderOf = (t) => (TXT_ORDER[t] || []).map((o) => (typeof o === 'string' ? { col: o } : o));
+
 const tables = blocks(fs.readFileSync(SRC, 'utf8')).map((b) => {
   const { rm, validation } = split(b.body);
   const r = adaptRm(rm);
-  return { table: r.table, title: b.title, rmSql: r.sql, validations: validation ? [{ label: r.table, sql: adaptValidation(validation, r.table) }] : [] };
+  if (!RM_KEYS[r.table]) throw new Error(`tabela sem chave do RM em RM_KEYS: ${r.table}`);
+  if (!TXT_ORDER[r.table]) throw new Error(`tabela sem ordem do TXT em TXT_ORDER: ${r.table}`);
+  return { table: r.table, title: b.title, rmSql: r.sql, rmKey: RM_KEYS[r.table], txtOrder: orderOf(r.table), validations: validation ? [{ label: r.table, sql: adaptValidation(validation, r.table) }] : [] };
 });
 
 const head = `// GERADO por scripts/gera-catalogo-folha.js a partir de docs/fontes/"SQL FOLHA - VERIFICA DIFERENCA ENTRE RM E ORIGEM.txt".
@@ -79,7 +114,9 @@ const head = `// GERADO por scripts/gera-catalogo-folha.js a partir de docs/font
 // Oracle), datas tratadas na base (CAST(LEFT(col, 10) AS DATE)) e valor convertido aceitando vazio dos dois lados
 // (A = B OR (A IS NULL AND B IS NULL)) nas validações. Parâmetro: {{CODCOLIGADA}}.
 // TABLES: ordem do arquivo de origem. rmSql roda NO RM (consulta temporária, sistema P); validations rodam NA BASE DE MIGRAÇÃO (só
-// leitura) e devolvem as linhas da carga (ZMIGRA_*) que não estão na cópia do RM. COMPLEMENT: vazio (não há chaves de TXT da Folha).
+// leitura) e devolvem as linhas da carga (ZMIGRA_*) que não estão na cópia do RM. rmKey: chave primária da tabela no RM (sem LOGID),
+// separa FALTA × DIVERGE. txtOrder: ordem das linhas no TXT, a dos pipelines do Hop. COMPLEMENT: vazio — na Folha o TXT complementar sai das próprias linhas da ZMIGRA (catalog.folhaTxtLine),
+// porque o TXT do Hop é a ZMIGRA inteira, coluna por coluna (conferido byte a byte com os TXT entregues).
 'use strict';
 
 `;

@@ -280,5 +280,153 @@ function computeComplement(def, txtBuf, rmRows, coligada) {
   return { inRm: rm.size, txtLines: lines.length, toLoad: missing.length, onlyRm, dupRm, dupTxt, warnings, content };
 }
 
+// ---------- Folha: TXT complementar e análise qualitativa (FALTA × DIVERGE) ----------
+// REFERÊNCIA = a consulta de validação da ferramenta: o TXT complementar tem EXATAMENTE as linhas que ela aponta como "não subiu"
+// (só as colunas da carga), para importar no RM e a validação seguinte dar 100%.
+// A validação compara chave + valores, então essas linhas são de dois tipos (análise, não muda o TXT):
+//  FALTA   = a chave do registro (rmKey, PK do RM) não existe no RM: importação nova;
+//  DIVERGE = a chave existe no RM com outro valor comparado (valor, motivo, função…): DIVERGE_<tabela>.csv mostra a carga e o RM
+//            lado a lado. São as linhas que o RM pode recusar ou duplicar ao importar — conferir antes.
+// Chave de identidade = colunas da rmKey que a validação compara. Se ela não vai além de CODCOLIGADA/CHAPA (ex.: PFDEPEND compara
+// pelo nome, não pelo NRODEPEND), não há como separar (split = false): sem análise de divergência para a tabela.
+
+// Condições de topo de "A AND B AND (C OR D)" (respeita parênteses, textos '...' e nomes [..]).
+function topAnd(s) {
+  const out = []; let depth = 0; let cur = ''; let str = false; let br = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (!br && ch === "'") str = !str;
+    else if (!str && ch === '[') br = true;
+    else if (br && ch === ']') br = false;
+    else if (!str && !br) {
+      if (ch === '(') depth++;
+      else if (ch === ')') depth--;
+      else if (depth === 0 && /\s/.test(s[i - 1] || ' ') && /^AND\s/i.test(s.slice(i, i + 4))) { out.push(cur.trim()); cur = ''; i += 3; continue; }
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+// Validação no formato do modelo da Folha: SELECT … FROM <carga> LEFT JOIN <RM> ON <condições> WHERE <filtro> [ORDER BY …].
+const ORDER_RE = /\s+ORDER\s+BY\s+[^()]*$/i;
+function parseValidation(sql) {
+  const s = String(sql).trim().replace(/;\s*$/, '');
+  const m = s.match(/^SELECT\s+[\s\S]*?\s+FROM\s+\[?(\w+)\]?\s+LEFT\s+JOIN\s+\[?(\w+)\]?\s+ON\s+([\s\S]*)\s+WHERE\s+([\s\S]*)$/i);
+  if (!m) return null;
+  const [, source, rm, on, tail] = m;
+  const om = tail.match(ORDER_RE);
+  const where = (om ? tail.slice(0, om.index) : tail).trim();
+  const order = om ? om[0].trim() : '';
+  const colRe = new RegExp(`(?<![\\w.\\]])${rm}\\.\\[?(\\w+)\\]?`, 'i');
+  const conds = topAnd(on).map((c) => ({ sql: c, col: ((c.match(colRe) || [])[1] || '').toUpperCase() }));
+  if (!conds.length || conds.some((c) => !c.col)) return null;
+  return { source, rm, conds, where, order };
+}
+
+// Identidade do registro para a tabela do modelo (def = item de TABLES com rmKey) a partir da validação.
+function identityOf(def, parsed) {
+  const key = (def && def.rmKey) || [];
+  const compared = new Set(parsed.conds.map((c) => c.col));
+  const id = key.filter((k) => compared.has(k));
+  const split = id.some((k) => k !== 'CODCOLIGADA' && k !== 'CHAPA');
+  return { split, idCols: split ? id : parsed.conds.map((c) => c.col), valueCols: split ? parsed.conds.map((c) => c.col).filter((c) => !id.includes(c)) : [] };
+}
+
+// Carga SEM a coluna CODCOLIGADA (padrão das ZMIGRA geradas pelo Hop): cada carga é de UMA coligada, informada na tela. As
+// referências <carga>.CODCOLIGADA da validação viram essa coligada (número validado). Só a carga; a cópia do RM mantém a coluna.
+function refsColigada(sql, source) {
+  return new RegExp(`(?<![\\w.\\]])\\[?${source}\\]?\\.\\[?CODCOLIGADA\\]?(?![\\w\\]])`, 'i').test(String(sql));
+}
+function withoutColigada(sql, source, coligada) {
+  if (!SRC_RE.test(String(source))) throw new Error(`Tabela da carga inválida: ${source}`);
+  const [c] = cleanColigadas({ coligadas: [coligada] });
+  const out = String(sql).replace(new RegExp(`(?<![\\w.\\]])\\[?${source}\\]?\\.\\[?CODCOLIGADA\\]?(?![\\w\\]])`, 'gi'), String(c));
+  checkSelect(out);
+  return out;
+}
+
+// Consultas a partir da validação que rodou (já com coligada aplicada). Só leitura (checkSelect).
+// txt: as MESMAS linhas da validação, só com as colunas da carga (a validação pode trazer colunas do RM, ex.: PFUFERIAS.CHAPA).
+// diverge: as linhas da validação cuja chave existe no RM + [CAMPOS DIVERGENTES] (comparações que não bateram com o registro do RM de
+// mesma chave) + os valores do RM desse registro ([RM <coluna>]), para a análise lado a lado.
+const qn = (s) => `[${String(s).replace(/]/g, ']]')}]`;
+// ORDER BY do TXT, o mesmo dos pipelines do Hop (def.txtOrder), só com as colunas que a carga tem (columns = nomes reais da tabela;
+// comparação sem caixa). Sem nenhuma coluna → '' (fica a ordem da validação).
+function txtOrderSql(order, columns) {
+  const byLower = new Map((columns || []).map((c) => [String(c).toLowerCase(), c]));
+  const parts = [];
+  for (const o of order || []) {
+    const real = byLower.get(String(o.col || '').toLowerCase());
+    if (!real) continue;
+    parts.push(o.expr ? o.expr : `${qn(real)}${o.desc ? ' DESC' : ''}`);
+  }
+  return parts.length ? `ORDER BY ${parts.join(', ')}` : '';
+}
+function classifySql(sql, def, { orderBy = '' } = {}) {
+  const p = parseValidation(sql);
+  if (!p) return null;
+  const id = identityOf(def, p);
+  const re = new RegExp(`(?<![\\w.\\]])${p.rm}\\.`, 'gi');
+  const asRm = (c) => c.sql.replace(re, 'LV_RM.');
+  const idConds = p.conds.filter((c) => id.idCols.includes(c.col)).map(asRm);
+  const head = `SELECT ${qn(p.source)}.*\nFROM ${qn(p.source)}\nLEFT JOIN ${qn(p.rm)}\n   ON ${p.conds.map((c) => c.sql).join('\n  AND ')}\nWHERE (${p.where})`;
+  const exists = `EXISTS (SELECT 1 FROM ${qn(p.rm)} AS LV_RM WHERE ${idConds.join(' AND ')})`;
+  const tailOrder = p.order ? `\n${p.order}` : '';
+  const txt = `${head}${orderBy ? `\n${orderBy}` : tailOrder}`;
+  let diverge = null;
+  if (id.split) {
+    const valueConds = p.conds.filter((c) => !id.idCols.includes(c.col));
+    const diff = valueConds.map((c) => `CASE WHEN NOT EXISTS (SELECT 1 FROM ${qn(p.rm)} AS LV_RM WHERE ${idConds.join(' AND ')} AND ${asRm(c)}) THEN '${c.col} ' ELSE '' END`);
+    const rmCols = [...new Set(valueConds.map((c) => c.col))];
+    diverge = `SELECT ${qn(p.source)}.*, RTRIM(CONCAT(${diff.join(', ')}, '')) AS [CAMPOS DIVERGENTES], ${rmCols.map((c) => `LV_R.${qn(c)} AS ${qn(`RM ${c}`)}`).join(', ')}\n`
+      + `FROM ${qn(p.source)}\nLEFT JOIN ${qn(p.rm)}\n   ON ${p.conds.map((c) => c.sql).join('\n  AND ')}\n`
+      + `OUTER APPLY (SELECT TOP 1 ${rmCols.map((c) => `LV_RM.${qn(c)}`).join(', ')} FROM ${qn(p.rm)} AS LV_RM WHERE ${idConds.join(' AND ')}) AS LV_R\n`
+      + `WHERE (${p.where})\n  AND ${exists}${tailOrder}`;
+  }
+  checkSelect(txt); if (diverge) checkSelect(diverge);
+  return { txt, diverge, split: id.split, idCols: id.idCols, valueCols: id.valueCols, source: p.source, rm: p.rm };
+}
+
+// Linha do TXT como o Apache Hop grava a ZMIGRA (Text file output dos pipelines de entregáveis, conferido byte a byte):
+// campos String sem máscara, trim nos dois lados, separador ";", aspas só se o valor tiver ";" ou aspas, UTF-8 sem BOM, CRLF.
+// O Hop converte o tipo lido da tabela: inteiro → como está; decimal/float → como o Java (Double.toString: 1 → "1.0");
+// nulo → vazio. Tipos sem conversão conferida (data, bit, binário…) não são gerados: a tabela vai para o resumo como pendência.
+const TXT_TEXT = new Set(['char', 'varchar', 'nchar', 'nvarchar', 'text', 'ntext', 'sysname']);
+const TXT_INT = new Set(['int', 'bigint', 'smallint', 'tinyint']);
+const TXT_DOUBLE = new Set(['decimal', 'numeric', 'float', 'real', 'money', 'smallmoney']);
+function javaDouble(x) {
+  const n = Number(x);
+  if (!Number.isFinite(n)) return String(n);
+  if (n === 0) return Object.is(n, -0) ? '-0.0' : '0.0';
+  const a = Math.abs(n);
+  if (a >= 1e-3 && a < 1e7) { const s = String(n); return /[.e]/i.test(s) ? s : `${s}.0`; }
+  const [m, e] = n.toExponential().split('e');
+  return `${m.includes('.') ? m : `${m}.0`}E${Number(e)}`;
+}
+function txtType(type) {
+  const t = String(type || '').toLowerCase();
+  return TXT_TEXT.has(t) ? 'text' : TXT_INT.has(t) ? 'int' : TXT_DOUBLE.has(t) ? 'double' : null;
+}
+// values/kinds sem a coluna CODCOLIGADA. Devolve { line, enclosed } (enclosed = campos que precisaram de aspas: aviso no resumo).
+function folhaTxtLine(values, kinds) {
+  let enclosed = 0;
+  const cells = values.map((v, i) => {
+    if (v === null || v === undefined) return '';
+    const s = kinds[i] === 'double' ? javaDouble(v) : kinds[i] === 'int' ? String(v) : String(v).trim();
+    if (s.includes(';') || s.includes('"')) { enclosed++; return `"${s.replace(/"/g, '""')}"`; }
+    return s;
+  });
+  return { line: `${cells.join(';')}\r\n`, enclosed };
+}
+// Nome do arquivo como nos entregáveis: ZMIGRA_PFFINANC + coligada 5 → COL_5\PFFINANC_COL_5.txt
+function folhaTxtName(source, coligada) {
+  if (!SRC_RE.test(String(source))) throw new Error(`Tabela da carga inválida: ${source}`);
+  const [c] = cleanColigadas({ coligadas: [coligada] });
+  return { folder: `COL_${c}`, file: `${String(source).replace(/^ZMIGRA_/i, '')}_COL_${c}.txt` };
+}
+
 module.exports = { SYSTEMS, PREFIX, MARKER, CODE_RE, TABLE_RE, consultaCode, cleanParams, renderRm, checkSelect, systemOf, pickTables, sourceOf, norm, splitTxt, keyOf, computeComplement, crc32,
-  LIMITS, outputColumns, partColumnOf, statsSql, planParts, partSql, partLabel, cleanColigadas, coligadaFilter, coligadaWhere, scopeValidation, allRowsSql };
+  LIMITS, outputColumns, partColumnOf, statsSql, planParts, partSql, partLabel, cleanColigadas, coligadaFilter, coligadaWhere, scopeValidation, allRowsSql,
+  topAnd, parseValidation, identityOf, refsColigada, withoutColigada, classifySql, txtOrderSql, javaDouble, txtType, folhaTxtLine, folhaTxtName };

@@ -81,7 +81,8 @@ function mount(app, deps, base) {
     const s = state();
     res.json({
       systems: Object.values(C.SYSTEMS).map((sy) => ({ id: sy.id, name: sy.name, ready: sy.ready,
-        usesPeriods: sy.tables.some((t) => t.rmSql.includes('{{CODPERLETS}}')), complementReady: sy.complement.length > 0, tables: sy.tables.map((t) => ({ table: t.table, code: C.consultaCode(t.table), validations: t.validations.map((v) => v.label), complement: sy.complement.some((k) => k.rmTable === t.table) })) })),
+        usesPeriods: sy.tables.some((t) => t.rmSql.includes('{{CODPERLETS}}')), complementReady: sy.complement.length > 0,
+        complementInValidation: sy.tables.some((t) => Array.isArray(t.rmKey)), tables: sy.tables.map((t) => ({ table: t.table, code: C.consultaCode(t.table), validations: t.validations.map((v) => v.label), complement: sy.complement.some((k) => k.rmTable === t.table) })) })),
       rm: s.rm.map(S.publicRm), last: s.last,
     });
   });
@@ -224,6 +225,34 @@ function mount(app, deps, base) {
   app.get(`${base}/jobs/:id`, (req, res) => { const j = jobs.get(str(req.params.id, 40)); if (!j) throw httpError(404, 'Trabalho não encontrado.'); res.json(publicJob(j)); });
   app.post(`${base}/jobs/:id/cancel`, (req, res) => { const j = jobs.get(str(req.params.id, 40)); if (!j) throw httpError(404, 'Trabalho não encontrado.'); j.cancelRequested = true; if (j.abort) j.abort(); j.say('Cancelamento pedido: a etapa em andamento termina (ou é desfeita) e as próximas não começam.'); res.json({ ok: true }); });
 
+  // ---------- Baixar os TXT complementares (Folha) ----------
+  // Só arquivos que o próprio trabalho gerou (lista do resultado): a tela manda o índice, nunca um caminho.
+  function txtFilesOf(j) {
+    const out = [];
+    for (const v of (j.result && j.result.validation) || []) for (const f of (v.complement && v.complement.files) || []) out.push({ label: v.label, ...f, full: path.join(j.result.dir, 'COMPLEMENTO', f.rel) });
+    return out;
+  }
+  const sendName = (res, type, name) => { res.setHeader('Content-Type', type); res.setHeader('Content-Disposition', `attachment; filename="${name.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '')}"; filename*=UTF-8''${encodeURIComponent(name)}`); res.setHeader('Cache-Control', 'no-store'); };
+  app.get(`${base}/jobs/:id/txt/:n`, (req, res) => {
+    const j = jobs.get(str(req.params.id, 40)); if (!j) throw httpError(404, 'Trabalho não encontrado (o app foi reiniciado?). Os TXT continuam na pasta da execução.');
+    const f = txtFilesOf(j)[Number(req.params.n)];
+    if (!f || !fs.existsSync(f.full)) throw httpError(404, 'Arquivo não encontrado na pasta da execução.');
+    audit.log({ action: 'lv-txt-baixado', by: whoAmI(), detalhe: f.rel, linhas: f.lines });
+    sendName(res, 'text/plain; charset=utf-8', path.basename(f.full));
+    res.send(fs.readFileSync(f.full));
+  });
+  app.get(`${base}/jobs/:id/txt.zip`, async (req, res) => {
+    const j = jobs.get(str(req.params.id, 40)); if (!j) throw httpError(404, 'Trabalho não encontrado (o app foi reiniciado?). Os TXT continuam na pasta da execução.');
+    const files = txtFilesOf(j).filter((f) => fs.existsSync(f.full));
+    if (!files.length) throw httpError(404, 'Nenhum TXT complementar nesta execução.');
+    const zip = new (require('jszip'))();
+    for (const f of files) zip.file(f.rel.split(path.sep).join('/'), fs.readFileSync(f.full));
+    const resumo = path.join(j.result.dir, 'RESUMO.txt'); if (fs.existsSync(resumo)) zip.file('RESUMO.txt', fs.readFileSync(resumo));
+    audit.log({ action: 'lv-txt-baixado', by: whoAmI(), detalhe: `ZIP com ${files.length} TXT`, linhas: files.reduce((n, f) => n + f.lines, 0) });
+    sendName(res, 'application/zip', `COMPLEMENTO_${path.basename(j.result.dir)}.zip`);
+    res.send(await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
+  });
+
   // status (só na execução): tabela → 'ok' (cópia do RM gravada agora) | 'empty' (RM sem linhas nas coligadas). Tabela fora do
   // status não é validada: a cópia na base é de outra hora e daria um resultado falso.
   // SQL de cada validação pronto para o SSMS: cabeçalho com o contexto + USE do banco + a consulta EXATA que rodou (com o filtro
@@ -236,7 +265,8 @@ function mount(app, deps, base) {
       `-- Carga: dbo.${v.source} · RM: dbo.${rmTable} = cópia do RM ${fresh ? 'gravada nesta base por esta execução' : 'que já estava nesta base (Só validar)'}.`,
       v.rmEmpty ? `-- O RM não tinha linhas de ${rmTable} nessas coligadas: a consulta abaixo lista TODA a carga delas (= o que não subiu).`
         : '-- Linhas devolvidas = as que estão na carga e NÃO estão no RM (mesma regra da ferramenta).',
-      v.scoped === false && coligadas ? `-- A carga ${v.source} não tem CODCOLIGADA: comparada inteira.` : null,
+      v.coligadaFixa !== undefined && v.coligadaFixa !== null ? `-- A carga ${v.source} não tem CODCOLIGADA (ZMIGRA do Hop): tratada inteira como coligada ${v.coligadaFixa} (no lugar de ${v.source}.CODCOLIGADA).`
+        : v.scoped === false && coligadas ? `-- A carga ${v.source} não tem CODCOLIGADA: comparada inteira.` : null,
     ].filter(Boolean);
     const body = [`USE ${'[' + String(target.database).replace(/]/g, ']]') + ']'};`, 'GO', '', String(v.sql).trim(), 'GO'];
     if (v.rmEmpty && modelSql) body.push('', '-- Comparação do modelo, para quando o RM tiver dados desta tabela:', ...String(modelSql).trim().split('\n').map((l) => `-- ${l}`));
@@ -245,6 +275,8 @@ function mount(app, deps, base) {
   async function runValidations(conn, defs, dir, job, { coligadas = null, status = null, target = null } = {}) {
     const items = defs.flatMap((d) => d.validations.map((v) => {
       const it = { label: v.label, sql: v.sql, source: C.sourceOf(v.sql), file: path.join(dir, `NAO_SUBIU_${fileSafe(v.label)}.csv`) };
+      // Folha (modelo com rmKey): o processo-filho grava também o TXT complementar (as mesmas linhas, layout do Hop) e a divergência
+      if (Array.isArray(d.rmKey)) it.folha = { rmKey: d.rmKey, txtOrder: d.txtOrder || [], dir: path.join(dir, 'COMPLEMENTO') };
       if (status) {
         const s = status.get(d.table);
         if (s === 'empty') it.rmEmpty = true;
@@ -254,7 +286,11 @@ function mount(app, deps, base) {
     }));
     job.current = 'Validando contra a carga (só leitura)…';
     const r = await worker(conn, 'lv-validate', { items, coligadas }, { onProgress: (done, total, inf) => { job.current = `Validando ${inf && inf.table ? inf.table : ''} (${done}/${total})`; job.updatedAt = Date.now(); } });
-    for (const v of r) job.say(v.error ? `[${v.label}] validação: ${v.skipped ? '' : 'ERRO '}${v.error}` : `[${v.label}] carga ${v.carga} · não subiu ${v.missing}${v.byColigada ? ` · ${v.byColigada.map((b) => `col. ${b.coligada}: ${b.missing}/${b.carga}`).join(' · ')}` : ''}`);
+    for (const v of r) {
+      job.say(v.error ? `[${v.label}] validação: ${v.skipped ? '' : 'ERRO '}${v.error}` : `[${v.label}] carga ${v.carga} · não subiu ${v.missing}${v.byColigada ? ` · ${v.byColigada.map((b) => `col. ${b.coligada}: ${b.missing}/${b.carga}`).join(' · ')}` : ''}`);
+      const k = v.complement;
+      if (k) job.say(k.error ? `[${v.label}] ${k.error}` : `[${v.label}] TXT complementar: ${k.files.map((f) => `${f.rel} (${f.lines})`).join(', ')}${k.diverge ? ` · ${k.diverge} já com a mesma chave no RM (DIVERGE_${fileSafe(v.label)}.csv)` : ''}`);
+    }
     // SQL para o SSMS (tela: "Copiar SQL"; pasta: CONSULTAS_VALIDACAO.sql). Só das validações que rodaram.
     if (target) {
       const modelOf = new Map(items.map((i) => [i.label, i]));
@@ -264,7 +300,7 @@ function mount(app, deps, base) {
         const it = modelOf.get(v.label);
         let modelSql = null;
         if (v.rmEmpty && it) { try { modelSql = v.scoped && coligadas ? C.scopeValidation(it.sql, it.source, coligadas) : it.sql; } catch { modelSql = it.sql; } }
-        v.sqlText = sqlForSsms(v, { target, coligadas: v.scoped === false ? null : coligadas, modelSql, fresh: !!status });
+        v.sqlText = sqlForSsms(v, { target, coligadas: v.scoped === false && (v.coligadaFixa === undefined || v.coligadaFixa === null) ? null : coligadas, modelSql, fresh: !!status });
         texts.push(v.sqlText);
       }
       if (texts.length) { try { fs.writeFileSync(path.join(dir, 'CONSULTAS_VALIDACAO.sql'), `﻿${texts.join('\r\n')}`, 'utf8'); } catch { /* o resumo segue sem o arquivo */ } }
@@ -285,7 +321,26 @@ function mount(app, deps, base) {
         if (v.error) { L.push(`  ${v.label.padEnd(32)} ${String(v.source).padEnd(28)} ${v.skipped ? '' : 'ERRO: '}${v.error}`); continue; }
         L.push(`  ${v.label.padEnd(32)} ${v.source.padEnd(28)} ${String(v.carga).padStart(8)} ${String(v.missing).padStart(10)} ${pct(v.carga, v.missing).padStart(8)}${v.rmEmpty ? '  (RM sem linhas nas coligadas: nada desta carga subiu)' : ''}`);
         if (v.byColigada && v.byColigada.length > 1) for (const b of v.byColigada) L.push(`  ${''.padEnd(32)} ${`  coligada ${b.coligada}`.padEnd(28)} ${String(b.carga).padStart(8)} ${String(b.missing).padStart(10)} ${pct(b.carga, b.missing).padStart(8)}`);
-        if (params && params.coligadas && v.scoped === false) L.push(`  ${''.padEnd(32)} ${v.source} não tem CODCOLIGADA: comparada a carga inteira`);
+        if (v.coligadaFixa !== undefined && v.coligadaFixa !== null) L.push(`  ${''.padEnd(32)} ${v.source} não tem CODCOLIGADA: a carga inteira foi tratada como coligada ${v.coligadaFixa}`);
+        else if (params && params.coligadas && v.scoped === false) L.push(`  ${''.padEnd(32)} ${v.source} não tem CODCOLIGADA: comparada a carga inteira`);
+      }
+      // Folha: TXT complementar = as linhas que não subiram, no layout do Hop, para importar no RM
+      const comp = validation.filter((v) => v.complement);
+      if (comp.length) {
+        L.push('', 'COMPLEMENTO — TXT para importar no RM (pasta COMPLEMENTO\\): as MESMAS linhas que a validação apontou, no layout do Hop',
+          `  ${'TABELA'.padEnd(20)} ${'ARQUIVO'.padEnd(40)} ${'LINHAS'.padStart(7)} ${'MESMA CHAVE NO RM'.padStart(18)}`);
+        for (const v of comp) {
+          const k = v.complement;
+          if (k.error) { L.push(`  ${v.label.padEnd(20)} ${k.error}`); continue; }
+          k.files.forEach((f, i) => L.push(`  ${(i ? '' : v.label).padEnd(20)} ${f.rel.padEnd(40)} ${String(f.lines).padStart(7)} ${i ? '' : String(k.split ? k.diverge || 0 : '—').padStart(18)}`));
+        }
+        const div = comp.filter((v) => v.complement.diverge);
+        L.push('', '  "MESMA CHAVE NO RM": linhas cuja chave (PK do RM) já existe no RM com algum valor comparado diferente. Estão no TXT (a validação',
+          '  as aponta), mas o RM pode recusar ou duplicar ao importar: confira DIVERGE_<tabela>.csv (carga × RM lado a lado) antes.');
+        if (div.length) L.push(`  Com divergência: ${div.map((v) => `${v.label} (${v.complement.diverge})`).join(', ')}`);
+        const enc = comp.filter((v) => v.complement.enclosed);
+        if (enc.length) L.push(`  ATENÇÃO: valores com ";" ou aspas foram delimitados por aspas (${enc.map((v) => v.label).join(', ')}): confira no RM.`);
+        L.push('  Ordem da lista = a do arquivo de origem da Folha (período aquisitivo → gozo → recibo → verbas; período da ficha → ficha financeira).');
       }
     }
     fs.writeFileSync(path.join(dir, 'RESUMO.txt'), `﻿${L.join('\r\n')}\r\n`, 'utf8');

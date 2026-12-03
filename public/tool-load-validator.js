@@ -27,7 +27,7 @@
       h('div', { class: 'page-head' }, h('div', { class: 'grow' },
         h('a', { class: 'link-quiet small', href: '#/tools' }, '← Ferramentas Auxiliares'),
         h('h1', null, tool ? tool.name : 'Validação de Carga'),
-        h('div', { class: 'muted' }, 'Confere se a carga foi de fato para o RM do cliente: extrai as tabelas do RM (consultas SQL temporárias pela API, criadas e apagadas a cada execução), grava cada uma na base de migração com o nome da tabela raiz, valida contra as ZMIGRA e (no Educacional) gera os TXT complementares.'))),
+        h('div', { class: 'muted' }, 'Confere se a carga foi de fato para o RM do cliente: extrai as tabelas do RM (consultas SQL temporárias pela API, criadas e apagadas a cada execução), grava cada uma na base de migração com o nome da tabela raiz, valida contra as ZMIGRA e gera os TXT complementares (Educacional: a partir dos TXT do Hop; Folha: direto na validação, para baixar e importar).'))),
       h('nav', { class: 'tabs', role: 'tablist' }, LV.state.systems.map((s) => h('button', { class: `tab${s.id === sys.id ? ' active' : ''}`, onclick: () => { if (!s.ready) { LV.system = s.id; rerender(); return; } LV.system = s.id; saveLast({ system: s.id }); rerender(); } }, s.name, s.ready ? null : h('span', { class: 'muted small' }, ' · em breve')))),
       sys.ready ? body(sys) : h('section', { class: 'card lv-section' }, h('h2', null, `${sys.name}: em breve`), h('p', { class: 'muted' }, 'O modelo de consultas e validações da Folha ainda não está disponível nesta versão. Por enquanto, a ferramenta atende o Educacional.'))));
   }
@@ -249,6 +249,28 @@
     // filtro da lista de validações (fica entre redesenhos)
     const VFILTERS = [['all', 'Todas'], ['pend', 'Com pendência'], ['ok', '100% no RM'], ['skip', 'Não validadas']];
     const vMatch = (v, f) => (f === 'all' ? true : f === 'skip' ? !!v.error : f === 'ok' ? !v.error && !v.missing : !v.error && v.missing > 0);
+    // TXT complementar da Folha (gerado na validação: as mesmas linhas que "não subiram", no layout do Hop). Baixa pelo servidor
+    // (só arquivos do próprio trabalho, pelo índice) e salva com o nome do arquivo.
+    async function downloadGet(url, fallback) {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `Erro ${r.status}`);
+      const cd = r.headers.get('Content-Disposition') || '';
+      const name = decodeURIComponent((cd.match(/filename\*=UTF-8''([^;]+)/) || [])[1] || '') || fallback;
+      const href = URL.createObjectURL(await r.blob());
+      const a = h('a', { href, download: name }); document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(href), 5000);
+    }
+    const txtIndex = (val) => { const out = []; for (const v of val || []) for (const f of (v.complement && v.complement.files) || []) out.push({ v, f }); return out; };
+    function txtCell(v, all) {
+      const k = v.complement;
+      if (!k) return h('td', { class: 'lv-col-txt' }, v.missing ? h('span', { class: 'muted small' }, '—') : null);
+      if (k.error) return h('td', { class: 'lv-col-txt' }, h('span', { class: 'lv-tag bad', title: k.error }, 'TXT não gerado'), h('div', { class: 'lv-sub' }, k.error));
+      return h('td', { class: 'lv-col-txt' },
+        k.files.map((f) => h('button', { class: 'btn sm', title: `${f.rel} — ${f.lines} linha(s) para importar no RM`, onclick: (e) => busy(e.currentTarget, () => downloadGet(`${BASE}/jobs/${LV.job.id}/txt/${all.findIndex((x) => x.f === f)}`, f.rel.split(/[\\/]/).pop()), 'Baixando…') },
+          icon('download', 13), k.files.length > 1 ? ` TXT col. ${f.coligada}` : ' TXT', h('span', { class: 'lv-sub' }, ` ${N(f.lines)}`))),
+        k.split && k.diverge ? h('div', null, h('span', { class: 'lv-tag warn', title: 'Linhas do TXT cuja chave já existe no RM com algum valor diferente: o RM pode recusar ou duplicar ao importar. Veja DIVERGE_<tabela>.csv na pasta (carga × RM lado a lado).' }, `${N(k.diverge)} com a mesma chave no RM`)) : null,
+        k.enclosed ? h('div', { class: 'lv-sub' }, `${N(k.enclosed)} valor(es) com ";" ou aspas, delimitados por aspas`) : null);
+    }
     // origem da carga só quando foge do padrão ZMIGRA_<tabela> (ex.: ZPESSOA, ZMIGRA_SPESSOA_SALUNO, SNOTAETAPA (FALTAS…))
     const srcLine = (v) => (v.source && v.source !== `ZMIGRA_${v.label}` ? h('div', { class: 'lv-sub' }, 'carga: ', h('span', { class: 'mono' }, v.source)) : null);
     function validationBlock(val) {
@@ -259,9 +281,10 @@
         return h('button', { class: `lv-chip${f === id ? ' on' : ''}`, onclick: () => { LV.vfilter = id; drawJob(); } }, name, h('span', { class: 'lv-chip-n' }, String(n)));
       }));
       const rows = [];
+      const hasTxt = val.some((v) => v.complement); const all = txtIndex(val); const span = hasTxt ? 5 : 4;
       for (const v of val.filter((x) => vMatch(x, f))) {
         if (v.error) {
-          rows.push(h('tr', { class: 'lv-row-skip' }, h('td', null, h('span', { class: 'mono lv-strong' }, v.label), srcLine(v)), h('td', { colspan: 4 }, pill(v.skipped ? 'soon' : 'overdue', v.skipped ? 'Não validada' : 'Erro'), h('div', { class: 'lv-sub' }, v.error))));
+          rows.push(h('tr', { class: 'lv-row-skip' }, h('td', null, h('span', { class: 'mono lv-strong' }, v.label), srcLine(v)), h('td', { colspan: span }, pill(v.skipped ? 'soon' : 'overdue', v.skipped ? 'Não validada' : 'Erro'), h('div', { class: 'lv-sub' }, v.error))));
           continue;
         }
         const p = pctOf(v.carga, v.missing);
@@ -272,25 +295,29 @@
           h('td', null, h('span', { class: 'mono lv-strong' }, v.label), srcLine(v),
             v.rmEmpty || v.scoped === false ? h('div', { class: 'lv-tags' },
               v.rmEmpty ? h('span', { class: 'lv-tag bad', title: 'O RM não tem linhas desta tabela nas coligadas escolhidas: toda a carga delas conta como "não subiu"' }, 'RM sem linhas') : null,
-              v.scoped === false ? h('span', { class: 'lv-tag', title: 'A carga não tem a coluna CODCOLIGADA: comparada inteira' }, 'carga sem coligada') : null) : null,
+              v.coligadaFixa !== undefined && v.coligadaFixa !== null ? h('span', { class: 'lv-tag', title: 'A carga não tem a coluna CODCOLIGADA (ZMIGRA gerada pelo Hop): comparada inteira como a coligada informada' }, `carga sem coligada: col. ${v.coligadaFixa}`)
+                : v.scoped === false ? h('span', { class: 'lv-tag', title: 'A carga não tem a coluna CODCOLIGADA: comparada inteira' }, 'carga sem coligada') : null) : null,
             toggle || v.sqlText ? h('div', { class: 'lv-row-acts' }, toggle,
               v.sqlText ? h('button', { class: 'lv-toggle', title: 'Copia a consulta de comparação exata desta execução (USE do banco + filtro de coligadas), para rodar no SSMS', onclick: () => copyText(v.sqlText, `SQL de ${v.label} copiado: cole no SSMS.`) }, '⧉ Copiar SQL') : null) : null),
           h('td', { class: 'num' }, N(v.carga)), h('td', { class: 'num' }, N((v.carga || 0) - (v.missing || 0))),
           h('td', { class: 'num' }, v.missing ? h('span', { class: 'lv-bad-n' }, N(v.missing)) : '0'),
-          h('td', null, meter(p, v.file ? `Linhas que não subiram: ${v.file}` : null))));
+          h('td', null, meter(p, v.file ? `Linhas que não subiram: ${v.file}` : null)),
+          hasTxt ? txtCell(v, all) : null));
         if (multi && open) for (const b of byC) {
           const bp = pctOf(b.carga, b.missing);
           rows.push(h('tr', { class: `lv-row-sub${b.carga ? '' : ' off'}` },
             h('td', null, `coligada ${b.coligada}`, b.carga ? null : h('span', { class: 'lv-sub' }, ' · sem carga')),
             h('td', { class: 'num' }, N(b.carga)), h('td', { class: 'num' }, N(b.carga - b.missing)),
             h('td', { class: 'num' }, b.missing ? h('span', { class: 'lv-bad-n' }, N(b.missing)) : '0'),
-            h('td', null, b.carga ? meter(bp) : h('span', { class: 'muted' }, '—'))));
+            h('td', null, b.carga ? meter(bp) : h('span', { class: 'muted' }, '—')), hasTxt ? h('td') : null));
         }
       }
       return h('section', { class: 'lv-block' },
-        h('div', { class: 'lv-block-head' }, h('h3', null, 'Validação: carga × RM'), chips),
+        h('div', { class: 'lv-block-head' }, h('h3', null, 'Validação: carga × RM'), chips,
+          all.length ? h('button', { class: 'btn sm primary', title: 'Todos os TXT complementares desta execução (pastas COL_<coligada>) + RESUMO.txt, num ZIP', onclick: (e) => busy(e.currentTarget, () => downloadGet(`${BASE}/jobs/${LV.job.id}/txt.zip`, 'COMPLEMENTO.zip'), 'Baixando…') }, icon('download', 13), ` Baixar todos os TXT (${all.length})`) : null),
         rows.length ? h('div', { class: 'lv-tablewrap' }, h('table', { class: 'lv-table' },
-          h('thead', null, h('tr', null, h('th', null, 'Tabela'), h('th', { class: 'num' }, 'Carga'), h('th', { class: 'num' }, 'No RM'), h('th', { class: 'num' }, 'Não subiu'), h('th', { class: 'lv-col-meter' }, '% no RM'))),
+          h('thead', null, h('tr', null, h('th', null, 'Tabela'), h('th', { class: 'num' }, 'Carga'), h('th', { class: 'num' }, 'No RM'), h('th', { class: 'num' }, 'Não subiu'), h('th', { class: 'lv-col-meter' }, '% no RM'),
+            hasTxt ? h('th', { class: 'lv-col-txt', title: 'As linhas que não subiram, no layout do Hop, para importar no RM' }, 'TXT para importar') : null)),
           h('tbody', null, rows))) : h('p', { class: 'muted' }, 'Nenhuma validação neste filtro.'));
     }
     function extractionBlock(ext) {
@@ -365,7 +392,8 @@
       sys.complementReady ? sec(4, 'Gerar complemento', 'Compara os TXT do Hop com as tabelas do RM já gravadas na base e gera, numa pasta nova, só as linhas que ainda não estão no RM.',
         h('div', { class: 'lv-grid' }, field('Pasta dos TXT do Hop', txtF.el), h('label', { class: 'check' }, incl, h('span', null, 'Copiar inteiros os TXT de tabelas ainda sem referência na base'))),
         h('div', { class: 'inline' }, gerar))
-        : sec(4, 'Gerar complemento', `Ainda não disponível ${sys.id === 'folha' ? 'para a Folha' : `para ${sys.name}`}: o modelo não tem as chaves dos TXT do Hop. Extrair do RM e validar funcionam normalmente.`),
+        : sys.complementInValidation ? sec(4, 'Complemento (TXT para importar no RM)', `${sys.id === 'folha' ? 'Na Folha' : `No ${sys.name}`}, o complemento sai na própria validação (Executar ou Só validar): para cada tabela com pendência, um TXT com exatamente as linhas que não subiram, no layout do Hop (COL_<coligada>\\<TABELA>_COL_<coligada>.txt), pronto para importar no RM. Baixe no resultado da validação. Linhas cuja chave já existe no RM com outro valor vêm sinalizadas (DIVERGE_<tabela>.csv). ZMIGRA sem a coluna CODCOLIGADA (geradas pelo Hop): informe uma coligada só.`)
+        : sec(4, 'Gerar complemento', `Ainda não disponível para ${sys.name}: o modelo não tem as chaves dos TXT do Hop. Extrair do RM e validar funcionam normalmente.`),
       jobHost);
     groupUi.forEach((g) => g.update()); tblTotal.textContent = `${chosen.size} de ${sys.tables.length}`;
     drawPlan(); drawJob(); refresh();

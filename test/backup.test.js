@@ -116,10 +116,10 @@ test('validar: senha errada, arquivo corrompido, manifesto adulterado, versão i
   assert.equal((await api('POST', '/api/backup/inspect', { path: out('fuga.gpbackup') })).json.code, 'CORRUPTED');
 
   const z3 = await JSZip.loadAsync(fs.readFileSync(out('plano.gpbackup')));
-  const m = JSON.parse(await z3.file('manifest.json').async('string')); m.version = 2; z3.file('manifest.json', JSON.stringify(m));
+  const m = JSON.parse(await z3.file('manifest.json').async('string')); m.version = 3; z3.file('manifest.json', JSON.stringify(m));
   fs.writeFileSync(out('futuro.gpbackup'), await z3.generateAsync({ type: 'nodebuffer' }));
   const f = await api('POST', '/api/backup/inspect', { path: out('futuro.gpbackup') });
-  assert.equal(f.json.code, 'INCOMPATIBLE'); assert.match(f.json.error, /versão 2/);
+  assert.equal(f.json.code, 'INCOMPATIBLE'); assert.match(f.json.error, /versão 3/);
 
   const plain = fs.readFileSync(out('plano.gpbackup')); const cut = plain.subarray(0, Math.floor(plain.length / 2));
   fs.writeFileSync(out('truncado.gpbackup'), cut);
@@ -376,4 +376,135 @@ test('canal: nome da pasta do computador é seguro; lista ignora arquivos fora d
   fs.writeFileSync(path.join(pc, 'GerenciadorProjetos-Backup-20261202-101500.gpbackup.123.tmp'), 'x');
   const l = BC.list(CANAL, { isEncrypted: B.isEncrypted }).filter((b) => b.computer === 'OUTRO');
   assert.deepEqual(l.map((b) => [b.name, b.encrypted]), [['GerenciadorProjetos-Backup-20261202-101500.gpbackup', false]]);
+});
+
+// ---------- Partes do backup (v1.30.0) e horários do automático ----------
+test('backup parcial: só as partes escolhidas (estado e arquivos), formato 2 (versões antigas recusam), nome com sufixo', async () => {
+  assert.equal((await api('POST', '/api/backup/export', { path: out('nada.gpbackup'), parts: [] })).json.code, 'PARTS_EMPTY');
+  const r = ok(await api('POST', '/api/backup/export', { path: out('so-horas.gpbackup'), password: PKG_PASS, parts: ['hours', 'xyz'] }));
+  assert.deepEqual(r.parts, ['hours']);
+  const pkg = await B.readBackup(fs.readFileSync(r.file), PKG_PASS);
+  assert.equal(pkg.manifest.version, 2, 'parcial = formato 2: o app de antes recusa (ele substituiria tudo)');
+  assert.deepEqual(pkg.parts, ['hours']);
+  assert.deepEqual(Object.keys(pkg.state).filter((k) => !['version', 'schemaVersion', 'migrations'].includes(k)).sort(), ['hours', 'timeEntries', 'timeNotes', 'timers']);
+  const names = [...pkg.files.keys()];
+  assert.ok(names.includes('data/evidencias/horas/2026-10/nota1_anexo.txt'));
+  assert.ok(!names.some((n) => /scripts\/|audit\.log|documentos\/|comunicacoes|projeto-canario|preferencias|credenciais/.test(n)), names.join(', '));
+  assert.equal(pkg.manifest.sections.projects, undefined); assert.equal(pkg.manifest.sections.timeEntries, store.data.timeEntries.length);
+  const full = ok(await api('POST', '/api/backup/export', { path: out('tudo-v130.gpbackup'), parts: ['config', 'projects', 'hours'] }));
+  assert.equal((await B.readBackup(fs.readFileSync(full.file))).manifest.version, 1, 'completo continua no formato 1 (abre nas versões anteriores)');
+  // pacote parcial adulterado (traz algo fora das partes que declara) é recusado
+  ok(await api('POST', '/api/backup/export', { path: out('so-horas-plano.gpbackup'), parts: ['hours'] }));
+  const zip = await JSZip.loadAsync(fs.readFileSync(out('so-horas-plano.gpbackup')));
+  const m = JSON.parse(await zip.file('manifest.json').async('string'));
+  const st = JSON.parse(await zip.file('data/projects.json').async('string')); st.coordinators = [{ id: 'intruso' }];
+  const buf = Buffer.from(JSON.stringify(st)); zip.file('data/projects.json', buf);
+  const f = m.files.find((x) => x.path === 'data/projects.json'); f.size = buf.length; f.sha256 = sha(buf);
+  zip.file('manifest.json', JSON.stringify(m));
+  await assert.rejects(B.readBackup(await zip.generateAsync({ type: 'nodebuffer' })), /fora das partes/);
+});
+
+test('restaurar parcial: só as horas voltam ao backup; projetos, configurações e arquivos das outras partes ficam como estão; 0 diferenças', async () => {
+  const cn = store.data.connections[0]; // a restauração do canal (backup sem senhas) deixou a conexão sem senha: define de novo
+  ok(await api('PUT', `/api/connections/${cn.id}`, { name: cn.name, env: cn.env, server: cn.server, database: cn.database, auth: cn.auth, user: cn.user, password: SQL_PASS }));
+  const bk = ok(await api('POST', '/api/backup/export', { path: out('base-parcial.gpbackup'), password: PKG_PASS, includeCredentials: true }));
+  const horasAntes = JSON.parse(JSON.stringify(store.data.timeEntries));
+  // depois do backup: muda as três partes
+  ok(await api('POST', '/api/projects', { name: 'Projeto Novo Depois Do Backup' }));
+  store.data.coordinators.push({ id: 'c2', name: 'Coordenador Novo', role: '', email: '', phone: '', notes: '' });
+  store.data.timeEntries.push({ ...store.data.timeEntries[0], id: 't-depois', date: '2026-11-02' });
+  store.save();
+  w('scripts/novo-depois.sql', 'select 2;'); w('evidencias/horas/2026-11/depois.txt', 'anexo novo');
+  const connPass = store.data.connections[0].passwordEnc;
+  const p = ok(await api('POST', '/api/backup/inspect', { path: bk.file, password: PKG_PASS }));
+  assert.deepEqual([p.parts, p.full, p.partialRestore], [['config', 'projects', 'hours'], true, true]);
+  assert.equal((await api('POST', '/api/backup/import', { token: p.token, parts: [] })).json.code, 'PARTS_EMPTY');
+  const r = ok(await api('POST', '/api/backup/import', { token: p.token, parts: ['hours'] }));
+  assert.deepEqual([r.parts, r.full, r.comparison.diffs.length], [['hours'], false, 0], JSON.stringify(r.comparison.diffs));
+  assert.ok(Object.keys(r.comparison.before).includes('timeEntries') && !Object.keys(r.comparison.before).includes('projects'), 'resumo só das partes restauradas');
+  assert.deepEqual(store.data.timeEntries, horasAntes, 'horas = as do backup');
+  assert.ok(store.data.projects.some((x) => x.name === 'Projeto Novo Depois Do Backup'), 'projetos deste computador ficaram');
+  assert.ok(store.data.coordinators.some((c) => c.id === 'c2'), 'configurações deste computador ficaram');
+  assert.equal(store.data.connections[0].passwordEnc, connPass, 'senha da conexão (configuração) intocada');
+  assert.ok(fs.existsSync(path.join(DATA, 'scripts', 'novo-depois.sql')), 'arquivos de projetos ficaram');
+  assert.ok(!fs.existsSync(path.join(DATA, 'evidencias', 'horas', '2026-11', 'depois.txt')), 'arquivos das horas = os do backup');
+  assert.ok(fs.existsSync(path.join(DATA, 'evidencias', 'horas', '2026-10', 'nota1_anexo.txt')));
+  assert.ok(fs.existsSync(r.safetyBackup), 'backup completo do estado anterior antes de restaurar');
+  assert.ok(!fs.readdirSync(tmp).some((n) => /^data\.(importando|anterior|falhou)-/.test(n)), 'sem pastas temporárias sobrando');
+  // backup só de horas: restaurar "projetos" é recusado; o padrão restaura só o que ele tem
+  const h = ok(await api('POST', '/api/backup/inspect', { path: out('so-horas.gpbackup'), password: PKG_PASS }));
+  assert.deepEqual([h.parts, h.full], [['hours'], false]);
+  assert.equal((await api('POST', '/api/backup/import', { token: h.token, parts: ['projects'] })).json.code, 'PARTS_NOT_IN_BACKUP');
+  const h2 = ok(await api('POST', '/api/backup/inspect', { path: out('so-horas.gpbackup'), password: PKG_PASS }));
+  const projetos = store.data.projects.length;
+  assert.equal(ok(await api('POST', '/api/backup/import', { token: h2.token })).comparison.diffs.length, 0);
+  assert.equal(store.data.projects.length, projetos, 'backup só de horas não mexe nos projetos');
+  // restaurar só configurações: os documentos e preferências vêm; as horas e projetos ficam
+  store.data.timeEntries.push({ ...store.data.timeEntries[0], id: 't-fica', date: '2026-11-03' }); store.save();
+  const c = ok(await api('POST', '/api/backup/inspect', { path: bk.file, password: PKG_PASS }));
+  const rc = ok(await api('POST', '/api/backup/import', { token: c.token, parts: ['config'] }));
+  assert.equal(rc.comparison.diffs.length, 0, JSON.stringify(rc.comparison.diffs));
+  assert.ok(!store.data.coordinators.some((x) => x.id === 'c2'), 'configurações = as do backup');
+  assert.ok(store.data.timeEntries.some((x) => x.id === 't-fica'), 'horas deste computador ficaram');
+  assert.match(store.data.connections[0].passwordEnc, /^AQAAANCMnd8BFdERjHoAwE/); assert.equal(await unprotect(store.data.connections[0].passwordEnc), SQL_PASS, 'senha da conexão veio do backup, protegida de novo');
+});
+
+test('restaurar parcial: falha depois de trocar volta tudo; backup de outro esquema só restaura completo', async () => {
+  const antes = JSON.stringify(withoutSecrets(store.data)); const arquivos = tree(DATA); delete arquivos['audit.log'];
+  const pkg = await B.readBackup(fs.readFileSync(out('so-horas.gpbackup')), PKG_PASS);
+  // esquema diferente: recusa a restauração parcial
+  const velho = { ...pkg, state: { ...pkg.state, schemaVersion: 0 } };
+  await assert.rejects(B.stageAndSwapParts({ dataDir: DATA, pkg: velho, parts: ['hours'], current: store.data, protect: async (x) => x }), /outro esquema/);
+  assert.equal(B.preview(velho).partialRestore, false);
+  // a troca acontece e a conferência acusa diferença → desfaz
+  const r = await B.stageAndSwapParts({ dataDir: DATA, pkg, parts: ['hours'], current: store.data, protect: async (x) => x });
+  r.expected.sections.timeEntries += 1; // força a diferença
+  const check = B.compareAfterParts(DATA, JSON.parse(fs.readFileSync(path.join(DATA, 'projects.json'), 'utf8')), r.expected, ['hours']);
+  assert.ok(check.diffs.length);
+  assert.ok(B.rollbackImport(DATA, r.previous));
+  store.reload();
+  assert.equal(JSON.stringify(withoutSecrets(store.data)), antes);
+  const depois = tree(DATA); delete depois['audit.log'];
+  assert.deepEqual(depois, arquivos, 'arquivos como antes');
+});
+
+test('automático nos horários escolhidos: dias da semana, faz o atrasado ao abrir (uma vez), partes no nome e no pacote', async () => {
+  assert.deepEqual(BC.cleanTimes('18:30, 9:05 12:00, 12:00'), ['09:05', '12:00', '18:30']);
+  assert.deepEqual(BC.cleanTimes(''), []);
+  assert.throws(() => BC.cleanTimes('25:00'), /Horário inválido/);
+  assert.throws(() => BC.cleanTimes('12:00; DROP'), /Horário inválido/);
+  assert.throws(() => BC.cleanDays([]), /pelo menos um dia/);
+  assert.deepEqual(BC.cleanDays([6, 1, 9, '3']), [1, 3, 6]);
+  // sexta 04/12/2026 (hora local deste computador)
+  const sex13 = new Date(2026, 11, 4, 13, 0);
+  assert.equal(BC.lastSlot(sex13, ['12:00', '18:00']).getHours(), 12);
+  assert.equal(BC.nextSlot(sex13, ['12:00', '18:00']).getHours(), 18);
+  assert.equal(BC.lastSlot(sex13, ['12:00'], [1]).getDate(), 30, 'só segunda: a última foi 30/11');
+  assert.equal(BC.nextSlot(sex13, ['12:00'], [1]).getDate(), 7, 'só segunda: a próxima é 07/12');
+  const cfg = { auto: true, passwordEnc: 'x', times: ['12:00', '18:00'], lastAutoAt: new Date(2026, 11, 4, 12, 0, 30).toISOString() };
+  assert.equal(BC.autoDue(cfg, sex13.getTime()), false, 'o das 12:00 já foi feito');
+  assert.equal(BC.autoDue(cfg, new Date(2026, 11, 4, 18, 0, 5).getTime()), true, 'chegou 18:00');
+  assert.equal(BC.autoDue({ ...cfg, lastAutoAt: new Date(2026, 11, 1, 18, 0).toISOString() }, sex13.getTime()), true, 'app fechado vários horários: faz um ao abrir');
+  // pela API: horários inválidos recusados; partes e horários gravados
+  assert.equal((await api('PUT', '/api/backup/channel-settings', { auto: true, password: PKG_PASS, times: '8h' })).json.code, 'BACKUP_TIME_INVALID');
+  assert.equal((await api('PUT', '/api/backup/channel-settings', { auto: true, password: PKG_PASS, times: '08:00', days: [] })).json.code, 'BACKUP_DAYS_EMPTY');
+  const s = ok(await api('PUT', '/api/backup/channel-settings', { auto: true, keep: 5, password: PKG_PASS, times: '08:00, 17:30', days: [1, 2, 3, 4, 5], parts: ['projects', 'hours'] })).settings;
+  assert.deepEqual([s.times, s.days, s.parts], [['08:00', '17:30'], [1, 2, 3, 4, 5], ['projects', 'hours']]);
+  assert.ok(s.nextAt, 'próximo horário para a tela');
+  const st = store.data.settings.backupChannel; st.lastAutoAt = new Date(2026, 11, 4, 8, 0, 10).toISOString(); st.lastAutoErrorAt = null; store.save();
+  const tick = app.locals.backupAutoTick;
+  assert.equal((await tick(new Date(2026, 11, 4, 12, 0))).skipped, true, 'entre 08:00 e 17:30: nada');
+  const r = await tick(new Date(2026, 11, 4, 17, 31));
+  assert.match(path.basename(r.file), /^GerenciadorProjetos-Auto-20261204-173100-projetos_horas\.gpbackup$/);
+  assert.equal((await tick(new Date(2026, 11, 4, 17, 45))).skipped, true, 'uma vez por horário');
+  assert.equal((await tick(new Date(2026, 11, 5, 9, 0))).skipped, true, 'sábado não está marcado');
+  assert.ok((await tick(new Date(2026, 11, 7, 8, 1))).file, 'segunda 08:00');
+  const pkg = await B.readBackup(fs.readFileSync(r.file), PKG_PASS);
+  assert.deepEqual(pkg.parts, ['projects', 'hours']);
+  const list = ok(await api('GET', '/api/backup/channel')).backups.filter((b) => b.auto);
+  assert.deepEqual(list[0].parts, ['projects', 'hours'], 'a lista mostra as partes pelo nome');
+  // falhou ao gravar: espera 30 min antes de tentar de novo
+  store.data.settings.backupChannel.lastAutoErrorAt = new Date(2026, 11, 8, 8, 0).toISOString(); store.save();
+  assert.equal((await tick(new Date(2026, 11, 8, 8, 10))).reason, 'espera');
+  ok(await api('PUT', '/api/backup/channel-settings', { auto: false, clearPassword: true, times: '', parts: ['config', 'projects', 'hours'] }));
 });

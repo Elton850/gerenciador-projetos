@@ -26,7 +26,50 @@ function cleanPrefs(p) {
 }
 
 const FORMAT = 'GerenciadorProjetosBackup';
-const VERSION = 1;
+// Formato 1 = backup completo (o de sempre). Formato 2 = backup PARCIAL (só algumas partes): versões antigas do app recusam (elas
+// substituiriam tudo e apagariam o que não veio no pacote). Este app lê os dois.
+const VERSION = 2;
+const VERSION_FULL = 1;
+
+// ---------- partes do backup ----------
+// Toda chave do estado e todo arquivo da pasta de dados pertence a UMA parte. O que não está listado em projetos/horas é "config":
+// assim um campo novo nunca fica fora de um backup completo. Backup parcial leva só as partes escolhidas; restaurar parcial troca só
+// as partes escolhidas e mantém o resto deste computador como está.
+const PARTS = ['config', 'projects', 'hours'];
+const PART_LABEL = { config: 'Configurações e cadastros', projects: 'Projetos', hours: 'Controle de Horas' };
+const PART_FILE = { config: 'config', projects: 'projetos', hours: 'horas' }; // sufixo do nome do arquivo parcial
+const PART_KEYS = {
+  projects: ['projects', 'scripts', 'reminders', 'emailGenerations', 'docGenerations'],
+  hours: ['hours', 'timeEntries', 'timers', 'timeNotes'],
+};
+const META_KEYS = new Set(['version', 'schemaVersion', 'migrations']); // do esquema: sempre do estado que recebe
+const partOfKey = (k) => (PART_KEYS.projects.includes(k) ? 'projects' : PART_KEYS.hours.includes(k) ? 'hours' : 'config');
+// rel: relativo à pasta de dados ("scripts/x.sql", "evidencias/horas/..."). Pastas de evidência dos projetos são "<slug>-<id>".
+function partOfFile(rel) {
+  if (rel.startsWith('scripts/')) return 'projects';
+  if (rel.startsWith('evidencias/horas/')) return 'hours';
+  if (rel.startsWith('evidencias/comunicacoes/')) return 'config';
+  if (rel.startsWith('evidencias/')) return 'projects';
+  return 'config'; // audit.log, documentos/ (documentos restaurados) e o que mais vier
+}
+// Seções do resumo por parte (files/evidenceFiles contam o pacote todo).
+const SECTION_PART = {
+  projects: 'projects', projectChecklists: 'projects', projectChecklistItems: 'projects', projectContacts: 'projects', milestoneReminders: 'projects',
+  scripts: 'projects', scriptFiles: 'projects', reminders: 'projects', emailGenerations: 'projects',
+  timeEntries: 'hours', timeNotes: 'hours',
+  cycles: 'config', stages: 'config', projectTypes: 'config', originSystems: 'config', checklists: 'config', checklistItems: 'config',
+  coordinators: 'config', documents: 'config', connections: 'config', emailTemplates: 'config', emailImages: 'config', documentFiles: 'config',
+};
+const isFull = (parts) => PARTS.every((p) => parts.includes(p));
+function cleanParts(v) {
+  if (v === undefined || v === null) return [...PARTS];
+  const list = Array.isArray(v) ? v : [];
+  const out = PARTS.filter((p) => list.includes(p));
+  if (!out.length) throw fail('PARTS_EMPTY', 'Escolha pelo menos uma parte para o backup.');
+  return out;
+}
+const sectionsOfParts = (s, parts) => Object.fromEntries(Object.entries(s).filter(([k]) => !SECTION_PART[k] || parts.includes(SECTION_PART[k])));
+const partsLabel = (parts) => (isFull(parts) ? 'tudo' : parts.map((p) => PART_LABEL[p]).join(' + '));
 const ENC_MAGIC = Buffer.from('GPBACKUP-ENC1\n');
 const SCRYPT = { N: 2 ** 17, r: 8, p: 1, maxmem: 256 * 1024 * 1024 };
 const MAX_DOC_BYTES = 200 * 1024 * 1024;
@@ -155,9 +198,12 @@ function decrypt(buf, password) {
 // ---------- exportar ----------
 // state: estado atual (store.data). opts.password: protege o pacote. opts.includeCredentials: só com senha.
 // opts.localSnapshot: cópia de segurança DESTA máquina (antes de importar) — mantém os blobs DPAPI, que só valem aqui.
-async function createBackup({ dataDir, state, password = '', includeCredentials = false, localSnapshot = false, unprotect, appVersion = '', prefs = null, now = new Date() }) {
+async function createBackup({ dataDir, state, password = '', includeCredentials = false, localSnapshot = false, unprotect, appVersion = '', prefs = null, parts: wanted, now = new Date() }) {
   if (includeCredentials && !password) throw fail('PASSWORD_REQUIRED', 'Para incluir as senhas das conexões, proteja o backup com senha.');
+  const parts = localSnapshot ? [...PARTS] : cleanParts(wanted); // a cópia de segurança antes de importar é sempre completa
+  const full = isFull(parts);
   const exported = JSON.parse(JSON.stringify(state));
+  if (!full) for (const k of Object.keys(exported)) if (!META_KEYS.has(k) && !parts.includes(partOfKey(k))) delete exported[k];
   const credentials = [];
   const credentialProblems = [];
   if (!localSnapshot) {
@@ -172,7 +218,7 @@ async function createBackup({ dataDir, state, password = '', includeCredentials 
   const files = [];
   const add = (name, buf) => { zip.file(name, buf); files.push({ path: name, size: buf.length, sha256: sha256(buf) }); };
   add('data/projects.json', Buffer.from(JSON.stringify(exported, null, 2), 'utf8'));
-  for (const rel of walk(dataDir)) add(`data/${rel}`, fs.readFileSync(path.join(dataDir, ...rel.split('/'))));
+  for (const rel of walk(dataDir)) if (full || parts.includes(partOfFile(rel))) add(`data/${rel}`, fs.readFileSync(path.join(dataDir, ...rel.split('/'))));
   // documentos cadastrados como arquivo: a cópia vai junto (na outra máquina o caminho original pode não existir)
   const documents = [];
   for (const d of exported.documents || []) {
@@ -186,12 +232,13 @@ async function createBackup({ dataDir, state, password = '', includeCredentials 
     documents.push({ id: d.id, original: p, entry });
   }
   if (credentials.length) add('credenciais.json', Buffer.from(JSON.stringify(credentials), 'utf8'));
-  const uiPrefs = cleanPrefs(prefs);
+  const uiPrefs = parts.includes('config') ? cleanPrefs(prefs) : {}; // preferências da tela são configuração
   if (Object.keys(uiPrefs).length) add('preferencias.json', Buffer.from(JSON.stringify(uiPrefs), 'utf8'));
+  const counted = sections(exported, files.map((f) => f.path));
   const manifest = {
-    format: FORMAT, version: VERSION, appVersion, schemaVersion: MIG.currentSchema(exported), createdAt: now.toISOString(),
-    encrypted: !!password, includesCredentials: credentials.length > 0, localSnapshot,
-    sections: sections(exported, files.map((f) => f.path)), documents, files,
+    format: FORMAT, version: full ? VERSION_FULL : VERSION, appVersion, schemaVersion: MIG.currentSchema(exported), createdAt: now.toISOString(),
+    encrypted: !!password, includesCredentials: credentials.length > 0, localSnapshot, parts,
+    sections: full ? counted : sectionsOfParts(counted, parts), documents, files,
   };
   zip.file('manifest.json', JSON.stringify(manifest, null, 2));
   const zipBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 } });
@@ -247,7 +294,18 @@ async function readBackup(buf, password = '') {
     if (!manifest.encrypted || !isEncrypted(buf)) throw fail('CORRUPTED', 'Backup sem proteção não pode conter senhas.');
     credentials = JSON.parse(files.get('credenciais.json').toString('utf8'));
   }
-  return { manifest, state, files, credentials, prefs };
+  // partes: formato 1 = completo; formato 2 = só as partes do manifesto, e o pacote não pode trazer nada de fora delas
+  let parts = [...PARTS];
+  if (manifest.version >= 2) {
+    try { parts = cleanParts(manifest.parts); } catch { throw fail('CORRUPTED', 'O backup não informa as partes que contém.'); }
+    const outside = (p) => !parts.includes(p);
+    const bad = Object.keys(state).filter((k) => !META_KEYS.has(k) && outside(partOfKey(k)))
+      .concat([...files.keys()].filter((f) => (f.startsWith('data/') && f !== 'data/projects.json' && outside(partOfFile(f.slice(5))))
+        || ((f.startsWith('documentos/') || f === 'preferencias.json') && outside('config'))))
+      .concat(credentials.filter((c) => !Array.isArray(c?.ptr) || outside(partOfKey(c.ptr[0]))).map(() => 'credenciais'));
+    if (bad.length) throw fail('CORRUPTED', `O backup parcial traz dados fora das partes que declara (${bad.slice(0, 3).join(', ')}).`);
+  }
+  return { manifest, state, files, credentials, prefs, parts };
 }
 
 function preview(pkg) {
@@ -257,6 +315,9 @@ function preview(pkg) {
     migrationsNeeded: MIG.pending(pkg.state).map((m) => m.id),
     encrypted: pkg.manifest.encrypted, includesCredentials: pkg.manifest.includesCredentials, localSnapshot: !!pkg.manifest.localSnapshot,
     sections: s, connectionsWithoutPassword: connectionsWithoutPassword(pkg.state, pkg),
+    parts: pkg.parts, full: isFull(pkg.parts),
+    // restaurar só algumas partes exige o mesmo esquema de dados (não mistura estrutura antiga com a atual)
+    partialRestore: MIG.currentSchema(pkg.state) === MIG.SCHEMA_VERSION,
   };
 }
 // Conexões com usuário/senha SQL que ficarão sem senha depois da importação (será pedida de novo).
@@ -277,6 +338,111 @@ function renameRetry(a, b) {
   }
 }
 
+// documentos: o caminho original existe nesta máquina? mantém. Senão, a cópia do pacote vai para <dados>\documentos.
+function restoreDocuments(pkg, state, staging, dir) {
+  const restoredDocs = [];
+  for (const d of pkg.manifest.documents || []) {
+    const doc = (state.documents || []).find((x) => x.id === d.id);
+    if (!doc || !d.entry || fs.existsSync(d.original)) continue;
+    const buf = pkg.files.get(d.entry);
+    const rel = d.entry.split('/');
+    fs.mkdirSync(path.join(staging, ...rel.slice(0, -1)), { recursive: true });
+    // o mesmo arquivo pode já ter vindo em data/documentos (documento restaurado numa importação anterior): reaproveita;
+    // se for outro conteúdo com o mesmo nome, grava ao lado com sufixo
+    const name = rel[rel.length - 1]; const ext = path.extname(name); const stem = name.slice(0, name.length - ext.length);
+    for (let i = 2; ; i++) {
+      const target = path.join(staging, ...rel);
+      if (!fs.existsSync(target)) { fs.writeFileSync(target, buf, { flag: 'wx' }); break; }
+      if (sha256(fs.readFileSync(target)) === sha256(buf)) break;
+      rel[rel.length - 1] = `${stem} (${i})${ext}`;
+    }
+    doc.source = { ...doc.source, path: path.join(dir, ...rel) };
+    restoredDocs.push(d.id);
+  }
+  return restoredDocs;
+}
+// senhas incluídas no pacote cifrado: protegidas de novo com a DPAPI desta máquina (nunca gravadas em claro). only: partes restauradas.
+async function restoreCredentials(pkg, state, protect, only = null) {
+  for (const c of pkg.credentials || []) {
+    if (only && !only.includes(partOfKey(c.ptr[0]))) continue;
+    const parent = at(state, c.ptr);
+    if (parent && typeof parent === 'object') parent.passwordEnc = await protect(c.password);
+  }
+}
+
+// Restaurar SÓ algumas partes: monta a pasta nova com os dados atuais das outras partes + as partes escolhidas do backup, confere e
+// troca (mesmo esquema de troca/desfazer da importação completa). current: estado atual (store.data). Devolve também o que se espera
+// encontrar depois (seções e arquivos), para conferir após recarregar.
+async function stageAndSwapParts({ dataDir, pkg, parts, current, protect, now = new Date() }) {
+  if (!parts.every((p) => pkg.parts.includes(p))) throw fail('PARTS_NOT_IN_BACKUP', 'Este backup não contém todas as partes escolhidas.');
+  if (MIG.currentSchema(pkg.state) !== MIG.SCHEMA_VERSION) throw fail('PARTIAL_SCHEMA', 'Este backup é de outro esquema de dados: restaure-o por completo (todas as partes).');
+  const dir = path.resolve(dataDir);
+  const tag = stamp(now);
+  const staging = `${dir}.importando-${tag}`;
+  const previous = `${dir}.anterior-${tag}`;
+  const state = JSON.parse(JSON.stringify(current));
+  const src = pkg.state;
+  for (const k of new Set([...Object.keys(state), ...Object.keys(src)])) {
+    if (META_KEYS.has(k) || !parts.includes(partOfKey(k))) continue;
+    if (Object.prototype.hasOwnProperty.call(src, k)) state[k] = JSON.parse(JSON.stringify(src[k])); else delete state[k];
+  }
+  const expectFiles = new Map();
+  try {
+    fs.mkdirSync(staging, { recursive: true });
+    // arquivos atuais das partes que ficam como estão
+    for (const rel of walk(dir)) {
+      if (parts.includes(partOfFile(rel))) continue;
+      const buf = fs.readFileSync(path.join(dir, ...rel.split('/')));
+      const target = path.join(staging, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, buf, { flag: 'wx' });
+      expectFiles.set(rel, sha256(buf));
+    }
+    // arquivos do backup das partes escolhidas
+    for (const [name, buf] of pkg.files) {
+      if (!name.startsWith('data/') || name === 'data/projects.json') continue;
+      const rel = name.slice(5);
+      if (!parts.includes(partOfFile(rel))) continue;
+      const target = path.join(staging, ...rel.split('/'));
+      if (!target.startsWith(staging + path.sep)) throw fail('CORRUPTED', 'O backup contém um caminho de arquivo inválido.');
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, buf, { flag: 'wx' });
+      expectFiles.set(rel, sha256(buf));
+    }
+    const restoredDocs = parts.includes('config') ? restoreDocuments(pkg, state, staging, dir) : [];
+    for (const id of restoredDocs) { // documento copiado para <dados>\documentos também precisa estar lá depois
+      const p = state.documents.find((x) => x.id === id).source.path;
+      expectFiles.set(path.relative(dir, p).split(path.sep).join('/'), sha256(fs.readFileSync(path.join(staging, path.relative(dir, p)))));
+    }
+    await restoreCredentials(pkg, state, protect, parts);
+    applyDefaults(state); // mesma normalização da carga: o que se espera depois é o que o app vai ler
+    fs.writeFileSync(path.join(staging, 'projects.json'), JSON.stringify(state, null, 2), 'utf8');
+    for (const [rel, h] of expectFiles) if (sha256(fs.readFileSync(path.join(staging, ...rel.split('/')))) !== h) throw fail('IMPORT_FAILED', `Falha ao gravar ${rel}.`);
+    JSON.parse(fs.readFileSync(path.join(staging, 'projects.json'), 'utf8'));
+    const expected = { sections: sections(state, ['data/projects.json', ...[...expectFiles.keys()].map((f) => `data/${f}`)]), files: expectFiles };
+    if (fs.existsSync(dir)) renameRetry(dir, previous);
+    try { renameRetry(staging, dir); } catch (e) { if (fs.existsSync(previous)) renameRetry(previous, dir); throw e; }
+    return { previous: fs.existsSync(previous) ? previous : null, restoredDocs, expected };
+  } catch (e) {
+    fs.rmSync(staging, { recursive: true, force: true });
+    if (e.code === 'BAD_PASSWORD' || e.code === 'CORRUPTED') throw e;
+    throw Object.assign(new Error(`A importação não foi concluída e nada foi alterado: ${e.message}`), { status: e.status || 500, code: e.code || 'IMPORT_FAILED' });
+  }
+}
+
+// Depois da restauração parcial e de recarregar: confere seções e arquivos com o esperado (mostra só as seções das partes restauradas).
+function compareAfterParts(dataDir, state, expected, parts) {
+  const files = ['data/projects.json', ...walk(dataDir).filter((f) => f !== 'audit.log' || expected.files.has(f)).map((f) => `data/${f}`)];
+  const now = sections(state, files);
+  const diffs = Object.keys(expected.sections).filter((k) => now[k] !== expected.sections[k]).map((k) => ({ section: k, expected: expected.sections[k], found: now[k] }));
+  for (const [rel, h] of expected.files) {
+    let b = null;
+    try { b = fs.readFileSync(path.join(dataDir, ...rel.split('/'))); } catch { /* */ }
+    if (!b || sha256(b) !== h) diffs.push({ file: `data/${rel}` });
+  }
+  return { before: sectionsOfParts(expected.sections, parts), after: sectionsOfParts(now, parts), diffs };
+}
+
 // Monta a pasta nova ao lado da atual, confere e troca. Devolve { previous } (pasta anterior, para desfazer) — quem chama recarrega e
 // confirma (commitImport) ou desfaz (rollbackImport).
 async function stageAndSwap({ dataDir, pkg, protect, now = new Date() }) {
@@ -294,31 +460,8 @@ async function stageAndSwap({ dataDir, pkg, protect, now = new Date() }) {
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, buf, { flag: 'wx' });
     }
-    // documentos: o caminho original existe nesta máquina? mantém. Senão, a cópia do pacote vai para <dados>\documentos.
-    const restoredDocs = [];
-    for (const d of pkg.manifest.documents || []) {
-      const doc = (state.documents || []).find((x) => x.id === d.id);
-      if (!doc || !d.entry || fs.existsSync(d.original)) continue;
-      const buf = pkg.files.get(d.entry);
-      const rel = d.entry.split('/');
-      fs.mkdirSync(path.join(staging, ...rel.slice(0, -1)), { recursive: true });
-      // o mesmo arquivo pode já ter vindo em data/documentos (documento restaurado numa importação anterior): reaproveita;
-      // se for outro conteúdo com o mesmo nome, grava ao lado com sufixo
-      const name = rel[rel.length - 1]; const ext = path.extname(name); const stem = name.slice(0, name.length - ext.length);
-      for (let i = 2; ; i++) {
-        const target = path.join(staging, ...rel);
-        if (!fs.existsSync(target)) { fs.writeFileSync(target, buf, { flag: 'wx' }); break; }
-        if (sha256(fs.readFileSync(target)) === sha256(buf)) break;
-        rel[rel.length - 1] = `${stem} (${i})${ext}`;
-      }
-      doc.source = { ...doc.source, path: path.join(dir, ...rel) };
-      restoredDocs.push(d.id);
-    }
-    // senhas incluídas no pacote cifrado: protegidas de novo com a DPAPI desta máquina (nunca gravadas em claro)
-    for (const c of pkg.credentials || []) {
-      const parent = at(state, c.ptr);
-      if (parent && typeof parent === 'object') parent.passwordEnc = await protect(c.password);
-    }
+    const restoredDocs = restoreDocuments(pkg, state, staging, dir);
+    await restoreCredentials(pkg, state, protect);
     fs.writeFileSync(path.join(staging, 'projects.json'), JSON.stringify(state, null, 2), 'utf8');
     // confere a pasta montada antes de trocar
     for (const f of pkg.manifest.files) {
@@ -365,6 +508,7 @@ function compareAfterImport(dataDir, state, pkg) {
 }
 
 module.exports = {
-  FORMAT, VERSION, PREF_KEYS, createBackup, readBackup, preview, stageAndSwap, rollbackImport, compareAfterImport,
+  FORMAT, VERSION, VERSION_FULL, PREF_KEYS, PARTS, PART_LABEL, PART_FILE, createBackup, readBackup, preview, stageAndSwap, stageAndSwapParts,
+  rollbackImport, compareAfterImport, compareAfterParts, cleanParts, isFull, partOfKey, partOfFile, partsLabel,
   missingPaths, remapPaths, sections, connectionsWithoutPassword, isEncrypted, stamp,
 };

@@ -1843,3 +1843,10 @@ p.lv-callout { padding-left: 12px; }
 .lv-add .lv-excl-row select { width: auto; flex: none; font-size: 12px; padding: 1px 4px; }
 .lv-add input.lv-rmcol { width: 12em; flex: none; font-size: 12px; padding: 2px 6px; text-transform: uppercase; }
 pre.code.lv-sqlview { max-height: 60vh; }
+
+/* Backup: partes e horários (v1.30.0) */
+.bk-parts { gap: 4px; }
+.bk-parts label { align-items: baseline; flex-wrap: nowrap; }
+.inline > input.bk-times { flex: none; width: 16em; }
+.bk-days { gap: 12px; }
+.bk-days label { gap: 4px; }

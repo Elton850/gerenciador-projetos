@@ -9,7 +9,7 @@ const SETTINGS_TABS = [
   { id: 'evidencias', label: 'Evidências', hint: 'Tamanho máximo e tipos de arquivo aceitos como evidência.' },
   { id: 'comunicacoes', label: 'Comunicações', hint: 'Modelos de e-mail reutilizáveis (variáveis e destinatários do projeto) e histórico dos e-mails gerados. A aplicação gera e você copia; ela não envia.' },
   { id: 'atualizacoes', label: 'Atualizações', hint: 'Versão do aplicativo, atualizações e configurações compartilháveis entre as suas instalações (pela pasta de publicação).' },
-  { id: 'backup', label: 'Backup e Restauração', hint: 'Exportar tudo para um arquivo ou para o canal (Google Drive), backup automático diário e importar em outra máquina (substitui os dados atuais).' },
+  { id: 'backup', label: 'Backup e Restauração', hint: 'Exportar tudo (ou só configurações, projetos ou horas) para um arquivo ou para o canal (Google Drive), backup automático nos horários escolhidos e restaurar tudo ou só algumas partes.' },
   { id: 'geral', label: 'Geral', hint: 'Responsáveis (coordenadores e analistas), sistemas de origem e alertas de prazo.' },
 ];
 // Card das abas Atualizações e Backup e Restauração: espaçamento e ações padronizados (classes .cfg-* em styles.css).

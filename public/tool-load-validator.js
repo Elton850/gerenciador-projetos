@@ -27,7 +27,7 @@
       h('div', { class: 'page-head' }, h('div', { class: 'grow' },
         h('a', { class: 'link-quiet small', href: '#/tools' }, '← Ferramentas Auxiliares'),
         h('h1', null, tool ? tool.name : 'Validação de Carga'),
-        h('div', { class: 'muted' }, 'Confere se a carga foi de fato para o RM do cliente: extrai as tabelas do RM (consultas SQL temporárias pela API, criadas e apagadas a cada execução), grava cada uma na base de migração com o nome da tabela raiz, valida contra as ZMIGRA e (no Educacional) gera os TXT complementares.'))),
+        h('div', { class: 'muted' }, 'Confere se a carga foi de fato para o RM do cliente: extrai as tabelas do RM (consultas SQL temporárias pela API, criadas e apagadas a cada execução), grava cada uma na base de migração com o nome da tabela raiz, valida contra as ZMIGRA e gera o que falta subir (TXT complementares; na Folha, também o que subiu diferente).'))),
       h('nav', { class: 'tabs', role: 'tablist' }, LV.state.systems.map((s) => h('button', { class: `tab${s.id === sys.id ? ' active' : ''}`, onclick: () => { if (!s.ready) { LV.system = s.id; rerender(); return; } LV.system = s.id; saveLast({ system: s.id }); rerender(); } }, s.name, s.ready ? null : h('span', { class: 'muted small' }, ' · em breve')))),
       sys.ready ? body(sys) : h('section', { class: 'card lv-section' }, h('h2', null, `${sys.name}: em breve`), h('p', { class: 'muted' }, 'O modelo de consultas e validações da Folha ainda não está disponível nesta versão. Por enquanto, a ferramenta atende o Educacional.'))));
   }
@@ -70,6 +70,86 @@
     return list.length > 50 ? { list: [], error: 'No máximo 50 coligadas por execução.' } : { list, error: null };
   }
 
+  // Baixa um arquivo da execução (TXT/CSV/ZIP) pelo navegador do app: o servidor só entrega arquivos desta execução, por índice.
+  async function download(url, fallback) {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `Erro ${r.status}`);
+    const cd = r.headers.get('Content-Disposition') || '';
+    const name = decodeURIComponent((cd.match(/filename\*=UTF-8''([^;]+)/) || [])[1] || '') || (cd.match(/filename="([^"]+)"/) || [])[1] || fallback;
+    const href = URL.createObjectURL(await r.blob());
+    const a = h('a', { href, download: name }); document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 5000);
+  }
+
+  // ---- Folha: regras de comparação por base de migração (recolhido; abre só quando precisa ajustar) ----
+  // A tela só escolhe entre as opções do modelo (modo por campo, tolerância, linhas a ignorar); o servidor valida e monta o SQL.
+  const MODE_TXT = { exato: 'Exato', tolerancia: 'Tolerância', zeros: 'Sem zeros à esquerda', ignorar: 'Não comparar' };
+  function folhaRulesUi(sys, dbOf) {
+    const count = h('span', { class: 'lv-count' });
+    const host = h('div', { class: 'lv-rules-body' });
+    let rules = { tables: {} }; let loadedFor = null;
+    const setCount = () => { const n = Object.keys(rules.tables || {}).length; count.textContent = n ? `${n} tabela(s) ajustada(s)` : 'padrão'; count.classList.toggle('on', n > 0); };
+    async function load(force) {
+      const db = dbOf();
+      if (!db) { rules = { tables: {} }; loadedFor = null; setCount(); host.replaceChildren(h('p', { class: 'muted small' }, 'Informe o banco da base de migração (passo 1): as regras valem por base.')); return; }
+      if (!force && loadedFor === db) return;
+      const r = await api('GET', `${BASE}/folha/rules?database=${encodeURIComponent(db)}`);
+      rules = r.rules || { tables: {} }; loadedFor = db; setCount(); draw();
+    }
+    function draw() {
+      const work = JSON.parse(JSON.stringify(rules.tables || {}));
+      const list = sys.model.map((t) => {
+        const tr = work[t.table] || (work[t.table] = {});
+        const keys = t.fields.filter((f) => f.key);
+        const fieldCtl = (f) => {
+          const cur = (tr.fields && tr.fields[f.rm]) || { mode: f.mode };
+          const sel = h('select', { title: `RM ${f.rm} × carga “${f.src}”${f.key ? ' (chave)' : ''}` }, f.modes.map((m) => h('option', { value: m, selected: m === cur.mode }, MODE_TXT[m])));
+          const tol = h('input', { type: 'text', class: 'lv-tol', value: cur.tol !== undefined ? String(cur.tol).replace('.', ',') : '0,01', title: 'Diferença aceita entre carga e RM (ex.: 0,01)' });
+          const wrap = h('label', { class: 'lv-field' }, h('span', { class: 'mono' }, f.rm), sel, tol);
+          const sync = () => {
+            tr.fields = tr.fields || {};
+            if (sel.value === f.mode) delete tr.fields[f.rm]; else tr.fields[f.rm] = sel.value === 'tolerancia' ? { mode: 'tolerancia', tol: tol.value } : { mode: sel.value };
+            tol.style.display = sel.value === 'tolerancia' ? '' : 'none';
+            wrap.classList.toggle('changed', sel.value !== f.mode || sel.value === 'tolerancia');
+          };
+          sel.onchange = sync; tol.oninput = sync;
+          tol.style.display = cur.mode === 'tolerancia' ? '' : 'none';
+          wrap.classList.toggle('changed', cur.mode !== f.mode || cur.mode === 'tolerancia');
+          return wrap;
+        };
+        const exHost = h('div', { class: 'lv-excl' });
+        const drawEx = () => {
+          const ex = tr.exclude || (tr.exclude = []);
+          exHost.replaceChildren(...ex.map((e, i) => {
+            const fsel = h('select', null, t.fields.map((f) => h('option', { value: f.rm, selected: f.rm === e.field }, f.rm)));
+            const vals = h('input', { type: 'text', value: Array.isArray(e.values) ? e.values.join(', ') : (e.values || ''), placeholder: 'valores separados por vírgula' });
+            fsel.onchange = () => { e.field = fsel.value; }; vals.oninput = () => { e.values = vals.value; };
+            return h('div', { class: 'lv-excl-row' }, h('span', { class: 'small muted' }, 'Ignorar linhas da carga com'), fsel, h('span', { class: 'small muted' }, 'em'), vals,
+              h('button', { class: 'lv-link', type: 'button', onclick: () => { ex.splice(i, 1); drawEx(); } }, 'remover'));
+          }), ex.length < 5 ? h('button', { class: 'lv-link', type: 'button', onclick: () => { ex.push({ field: (t.fields.find((f) => !f.key) || t.fields[1]).rm, values: '' }); drawEx(); } }, '+ ignorar linhas…') : null);
+        };
+        drawEx();
+        const vals = t.fields.filter((f) => !f.key || f.modes.length > 1);
+        return h('div', { class: 'lv-rule' },
+          h('div', { class: 'lv-rule-head' }, h('span', { class: 'mono lv-strong' }, t.table), h('span', { class: 'muted small' }, `${t.title} · chave ${keys.map((f) => f.rm).join(' + ')}`)),
+          h('div', { class: 'lv-fields' }, vals.map(fieldCtl)), exHost);
+      });
+      const save = h('button', { class: 'btn primary sm', type: 'button' }, 'Salvar regras');
+      save.onclick = () => busy(save, async () => { const r = await api('PUT', `${BASE}/folha/rules`, { database: dbOf(), rules: { tables: work } }); rules = r.rules; setCount(); draw(); toast('Regras salvas para esta base.', 'ok'); });
+      const reset = h('button', { class: 'btn ghost sm', type: 'button' }, 'Voltar ao padrão');
+      reset.onclick = () => busy(reset, async () => {
+        if (!(await confirmDialog({ title: 'Voltar ao padrão', message: `Apagar os ajustes de comparação da base ${dbOf()}? A comparação volta a ser a do modelo.`, okText: 'Voltar ao padrão' }))) return;
+        const r = await api('PUT', `${BASE}/folha/rules`, { database: dbOf(), rules: { tables: {} } }); rules = r.rules; setCount(); draw();
+      });
+      host.replaceChildren(h('p', { class: 'muted small' }, 'Valem para a base ', h('b', null, dbOf()), '. A chave (PK do RM) é sempre comparada e separa FALTA (vai no TXT complementar) de DIVERGE (existe no RM com outro valor). Datas comparam o dia; em valores, vazio conta como 0.'),
+        h('div', { class: 'lv-rules-list' }, list), h('div', { class: 'inline' }, save, reset));
+    }
+    const el = h('details', { class: 'lv-rules', ontoggle: (e) => { if (e.currentTarget.open) load().catch(fail); } },
+      h('summary', null, h('b', null, 'Regras de comparação'), count, h('span', { class: 'muted small' }, 'o que comparar em cada tabela, tolerâncias e linhas a ignorar')), host);
+    load().catch(() => {});
+    return { el, reload: () => load(true).catch(() => {}) };
+  }
+
   function body(sys) {
     const L = last();
     // ---- 1. Conexões ----
@@ -92,7 +172,7 @@
         try { await api('DELETE', `${BASE}/rm/${c.id}`); toast('Conexão removida.', 'ok'); rerender(); } catch (e) { fail(e); }
       } }, 'Remover'));
     const sqlConns = LV.conns.filter((c) => c.server);
-    const connSel = h('select', { onchange: () => { const c = LV.conns.find((x) => x.id === connSel.value); if (c && c.database && !dbIn.value) dbIn.value = c.database; saveLast({ connectionId: connSel.value }); LV.plan = null; drawPlan(); refresh(); } },
+    const connSel = h('select', { onchange: () => { const c = LV.conns.find((x) => x.id === connSel.value); if (c && c.database && !dbIn.value) { dbIn.value = c.database; dbIn.dispatchEvent(new Event('change')); } saveLast({ connectionId: connSel.value }); LV.plan = null; drawPlan(); refresh(); } },
       h('option', { value: '' }, sqlConns.length ? 'Escolha a conexão da base de migração…' : 'Nenhuma conexão cadastrada'),
       sqlConns.map((c) => h('option', { value: c.id, selected: c.id === L.connectionId }, `${c.name} — ${c.server}${c.env ? ` [${c.env}]` : ''}`)));
     const dbIn = h('input', { type: 'text', value: L.database || '', placeholder: 'Banco da base de migração', onchange: () => { saveLast({ database: dbIn.value.trim() }); LV.plan = null; drawPlan(); } });
@@ -138,6 +218,8 @@
 
     // coligadas conferidas na hora (o servidor valida de novo): chips com as que vão entrar, ou o erro
     const colInfo = h('div', { class: 'lv-colinfo' });
+    const rulesUi = sys.model ? folhaRulesUi(sys, () => dbIn.value.trim()) : null;
+    if (rulesUi) dbIn.addEventListener('change', () => rulesUi.reload());
     colIn.addEventListener('input', () => refresh());
     dbIn.addEventListener('input', () => refresh());
 
@@ -237,7 +319,14 @@
       const card = (label, value, sub, cls) => h('div', { class: `lv-kpi ${cls || ''}` }, h('span', { class: 'lv-kpi-label' }, label), h('span', { class: 'lv-kpi-value' }, value), sub ? h('span', { class: 'lv-kpi-sub' }, sub) : null);
       const cards = [];
       if (ext.length) cards.push(card('Tabelas', N(ext.length), [count('ok') ? `${count('ok')} gravada(s)` : null, count('empty') ? `${count('empty')} sem linhas no RM` : null, count('error') ? `${count('error')} com erro` : null].filter(Boolean).join(' · '), count('error') ? 'bad' : ''));
-      if (val.length) {
+      const fo = done.filter((v) => v.folha);
+      if (val.length && fo.length) {
+        const fa = fo.reduce((s, v) => s + (v.falta || 0), 0); const dv = fo.reduce((s, v) => s + (v.diverge || 0), 0);
+        cards.push(card('Carga comparada', N(carga), `${done.length} de ${val.length} validação(ões)`));
+        cards.push(card('Falta no RM', N(fa), fa ? 'vai no TXT complementar' : 'nenhuma chave faltando', fa ? 'bad' : 'ok'));
+        cards.push(card('Diverge', N(dv), dv ? 'no RM com outro valor: conferir' : 'nenhum valor diferente', dv ? 'warn' : 'ok'));
+        cards.push(h('div', { class: `lv-kpi ${tone(p)}` }, h('span', { class: 'lv-kpi-label' }, 'No RM'), h('span', { class: 'lv-kpi-value' }, fmtPct(p)), meter(p)));
+      } else if (val.length) {
         cards.push(card('Carga comparada', N(carga), `${done.length} de ${val.length} validação(ões)`));
         cards.push(card('Não subiu', N(miss), miss ? 'linhas da carga fora do RM' : 'tudo da carga está no RM', miss ? 'bad' : 'ok'));
         cards.push(h('div', { class: `lv-kpi ${tone(p)}` }, h('span', { class: 'lv-kpi-label' }, 'No RM'), h('span', { class: 'lv-kpi-value' }, fmtPct(p)), meter(p)));
@@ -264,6 +353,7 @@
           rows.push(h('tr', { class: 'lv-row-skip' }, h('td', null, h('span', { class: 'mono lv-strong' }, v.label), srcLine(v)), h('td', { colspan: 4 }, pill(v.skipped ? 'soon' : 'overdue', v.skipped ? 'Não validada' : 'Erro'), h('div', { class: 'lv-sub' }, v.error))));
           continue;
         }
+        if (v.folha) { rows.push(...folhaRow(v)); continue; }
         const p = pctOf(v.carga, v.missing);
         const byC = (v.byColigada || []).filter(Boolean);
         const multi = byC.length > 1; const key = v.label; const open = LV.vopen.has(key);
@@ -287,11 +377,62 @@
             h('td', null, b.carga ? meter(bp) : h('span', { class: 'muted' }, '—'))));
         }
       }
+      const isF = val.some((v) => v.folha);
+      const zipBtn = isF && LV.job && LV.job.result && LV.job.result.hasTxt ? h('button', { class: 'btn sm', title: 'Todos os TXT complementares desta execução (COL_<n>\\<TABELA>_COL_<n>.txt, só FALTA) + RESUMO.txt', onclick: (e) => busy(e.currentTarget, () => download(`${BASE}/jobs/${LV.job.id}/complemento.zip`, 'COMPLEMENTO.zip'), 'Gerando…') }, '⬇ Complemento (.zip)') : null;
       return h('section', { class: 'lv-block' },
-        h('div', { class: 'lv-block-head' }, h('h3', null, 'Validação: carga × RM'), chips),
+        h('div', { class: 'lv-block-head' }, h('h3', null, 'Validação: carga × RM'), chips, zipBtn),
         rows.length ? h('div', { class: 'lv-tablewrap' }, h('table', { class: 'lv-table' },
-          h('thead', null, h('tr', null, h('th', null, 'Tabela'), h('th', { class: 'num' }, 'Carga'), h('th', { class: 'num' }, 'No RM'), h('th', { class: 'num' }, 'Não subiu'), h('th', { class: 'lv-col-meter' }, '% no RM'))),
+          h('thead', null, h('tr', null, h('th', null, 'Tabela'), h('th', { class: 'num' }, 'Carga'), h('th', { class: 'num' }, 'No RM'),
+            ...(isF ? [h('th', { class: 'num', title: 'Chave não existe no RM: vai no TXT complementar' }, 'Falta'), h('th', { class: 'num', title: 'Chave existe no RM com outro valor: conferir (CSV)' }, 'Diverge')] : [h('th', { class: 'num' }, 'Não subiu')]),
+            h('th', { class: 'lv-col-meter' }, '% no RM'), isF ? h('th', null, 'Baixar') : null)),
           h('tbody', null, rows))) : h('p', { class: 'muted' }, 'Nenhuma validação neste filtro.'));
+    }
+    // Linha da Folha: Falta (TXT) e Diverge (CSV) separados; avisos e regras num selo discreto; coligadas recolhidas.
+    function folhaRow(v) {
+      const p = pctOf(v.carga, v.missing);
+      const byC = (v.byColigada || []).filter(Boolean);
+      const multi = byC.length > 1; const key = v.label; const open = LV.vopen.has(key);
+      const jobId = LV.job && LV.job.id; const dl = v.dl || {};
+      const get = (i, name) => (e) => busy(e.currentTarget, () => download(`${BASE}/jobs/${jobId}/files/${i}`, name), '…');
+      const txts = dl.txt || [];
+      // várias coligadas: uma lista compacta (um botão por coligada poluía a linha); uma só: botão direto
+      const txtPick = txts.length > 1 ? h('select', { class: 'lv-dl-sel', title: 'TXT complementar (layout do Hop) de uma coligada: só as linhas FALTA',
+        onchange: async (e) => {
+          const s = e.currentTarget; const t = txts.find((x) => String(x.i) === s.value); s.value = '';
+          if (!t) return;
+          s.disabled = true;
+          try { await download(`${BASE}/jobs/${jobId}/files/${t.i}`, `${v.label}_COL_${t.coligada}.txt`); } catch (err) { fail(err); } finally { s.disabled = false; }
+        } }, h('option', { value: '' }, `TXT (${txts.length})…`), txts.map((t) => h('option', { value: String(t.i) }, `Coligada ${t.coligada} · ${N(t.rows)} linha(s)`))) : null;
+      const btns = [
+        txtPick,
+        ...(txts.length === 1 ? txts.map((t) => h('button', { class: 'btn ghost sm', title: `TXT complementar da coligada ${t.coligada}: ${N(t.rows)} linha(s) FALTA no layout do Hop`, onclick: get(t.i, `${v.label}_COL_${t.coligada}.txt`) }, 'TXT')) : []),
+        dl.diverge !== null && dl.diverge !== undefined ? h('button', { class: 'btn ghost sm', title: 'Linhas DIVERGE: carga + campos divergentes + valor do RM (CSV)', onclick: get(dl.diverge, `DIVERGE_${v.label}.csv`) }, 'Diverge') : null,
+      ].filter(Boolean);
+      const info = [...(v.warnings || []), ...(v.notes || [])];
+      const toggle = multi ? h('button', { class: 'lv-toggle', 'aria-expanded': String(open), onclick: () => { if (open) LV.vopen.delete(key); else LV.vopen.add(key); drawJob(); } }, `${open ? '▾' : '▸'} ${byC.length} coligadas`) : null;
+      const out = [h('tr', { class: `lv-row ${tone(p)}` },
+        h('td', null, h('span', { class: 'mono lv-strong' }, v.label), srcLine(v),
+          v.rmEmpty || (v.rules || []).length || info.length || v.excluded ? h('div', { class: 'lv-tags' },
+            v.rmEmpty ? h('span', { class: 'lv-tag bad', title: 'O RM não tem linhas desta tabela nas coligadas escolhidas: toda a carga delas é FALTA' }, 'RM sem linhas') : null,
+            (v.rules || []).length || v.excluded ? h('span', { class: 'lv-tag', title: [...(v.rules || []), v.excluded ? `${v.excluded} linha(s) da carga ignorada(s) pelas regras` : null].filter(Boolean).join('\n') }, 'regras') : null,
+            info.length ? h('span', { class: 'lv-tag warn', title: info.join('\n') }, `⚠ ${info.length}`) : null) : null,
+          toggle || v.sqlText ? h('div', { class: 'lv-row-acts' }, toggle,
+            v.sqlText ? h('button', { class: 'lv-toggle', title: 'Copia as consultas FALTA e DIVERGE desta execução (USE do banco + coligadas + regras), para rodar no SSMS', onclick: () => copyText(v.sqlText, `SQL de ${v.label} copiado: cole no SSMS.`) }, '⧉ Copiar SQL') : null) : null),
+        h('td', { class: 'num' }, N(v.carga)), h('td', { class: 'num' }, N((v.carga || 0) - (v.missing || 0))),
+        h('td', { class: 'num' }, v.falta ? h('span', { class: 'lv-bad-n' }, N(v.falta)) : '0'),
+        h('td', { class: 'num' }, v.diverge ? h('span', { class: 'lv-warn-n' }, N(v.diverge)) : '0'),
+        h('td', null, meter(p)),
+        h('td', { class: 'lv-dl' }, btns.length ? btns : h('span', { class: 'muted' }, '—')))];
+      if (multi && open) for (const b of byC) {
+        const bp = pctOf(b.carga, b.missing);
+        out.push(h('tr', { class: `lv-row-sub${b.carga ? '' : ' off'}` },
+          h('td', null, `coligada ${b.coligada}`, b.carga ? null : h('span', { class: 'lv-sub' }, ' · sem carga')),
+          h('td', { class: 'num' }, N(b.carga)), h('td', { class: 'num' }, N(b.carga - b.missing)),
+          h('td', { class: 'num' }, b.falta ? h('span', { class: 'lv-bad-n' }, N(b.falta)) : '0'),
+          h('td', { class: 'num' }, b.diverge ? h('span', { class: 'lv-warn-n' }, N(b.diverge)) : '0'),
+          h('td', null, b.carga ? meter(bp) : h('span', { class: 'muted' }, '—')), h('td')));
+      }
+      return out;
     }
     function extractionBlock(ext) {
       const bad = ext.some((e) => extState(e) === 'error');
@@ -326,7 +467,7 @@
             h('thead', null, h('tr', null, ['TXT', 'No RM', 'Linhas no TXT', 'A subir', 'Só no RM', 'Situação'].map((x, i) => h('th', { class: i && i < 5 ? 'num' : null }, x)))),
             h('tbody', null, res.rows.map((r) => h('tr', null, h('td', { class: 'mono lv-strong' }, r.table), h('td', { class: 'num' }, N(r.inRm)), h('td', { class: 'num' }, N(r.txtLines)), h('td', { class: 'num' }, r.toLoad ? pill('soon', N(r.toLoad)) : N(r.toLoad)), h('td', { class: 'num' }, N(r.onlyRm)), h('td', null, h('span', { class: 'lv-sub' }, r.status)))))))) : null,
         res.warnings && res.warnings.length ? h('ul', { class: 'lv-callout warn' }, res.warnings.map((w) => h('li', null, w))) : null,
-        res.dir ? h('div', { class: 'lv-files' }, h('span', { class: 'muted small' }, 'Arquivos (resumo, linhas que não subiram, cópias, CONSULTAS_VALIDACAO.sql):'), h('code', { class: 'mono' }, res.dir),
+        res.dir ? h('div', { class: 'lv-files' }, h('span', { class: 'muted small' }, (res.validation || []).some((v) => v.folha) ? 'Arquivos (RESUMO, COMPLEMENTO\\ com os TXT, FALTA_/DIVERGE_*.csv, cópias, CONSULTAS_VALIDACAO.sql):' : 'Arquivos (resumo, linhas que não subiram, cópias, CONSULTAS_VALIDACAO.sql):'), h('code', { class: 'mono' }, res.dir),
           h('button', { class: 'btn ghost sm', onclick: () => copyText(res.dir, 'Caminho copiado.') }, 'Copiar caminho'),
           (res.validation || []).some((v) => v.sqlText) ? h('button', { class: 'btn ghost sm', title: 'Todas as consultas de comparação desta execução, uma depois da outra', onclick: () => copyText(res.validation.filter((v) => v.sqlText).map((v) => v.sqlText).join('\r\n'), 'Todas as consultas copiadas: cole no SSMS.') }, 'Copiar todas as consultas') : null) : null,
         j.log && j.log.length ? h('details', { class: 'lv-log' }, h('summary', null, `Registro (${j.log.length})`), h('pre', null, j.log.join('\n'))) : null));
@@ -359,10 +500,11 @@
           sys.usesPeriods ? field('Períodos letivos (frequência)', perIn) : null,
           field('Pasta de saída', outF.el, 'Cada execução cria uma pasta nova em ValidacaoCarga\\ (protegida contra commit no Git).')),
         h('div', { class: 'lv-tables-head' }, h('b', null, 'Tabelas'), tblTotal, h('span', { class: 'grow' }), allBtn(true), allBtn(false)),
-        h('div', { class: 'lv-groups' }, groupUi.map((g) => g.el))),
+        h('div', { class: 'lv-groups' }, groupUi.map((g) => g.el)),
+        rulesUi ? rulesUi.el : null),
       secB(3, 'Extrair do RM e validar', 'Conferir lê a base e conta as linhas no RM (nada é gravado). Depois, Executar extrai uma tabela por vez e substitui a cópia na base (uma transação por tabela).', null,
         h('div', { class: 'lv-actions' }, conferir, soValidar, missingHint), planHost),
-      sys.complementReady ? sec(4, 'Gerar complemento', 'Compara os TXT do Hop com as tabelas do RM já gravadas na base e gera, numa pasta nova, só as linhas que ainda não estão no RM.',
+      sys.model ? null : sys.complementReady ? sec(4, 'Gerar complemento', 'Compara os TXT do Hop com as tabelas do RM já gravadas na base e gera, numa pasta nova, só as linhas que ainda não estão no RM.',
         h('div', { class: 'lv-grid' }, field('Pasta dos TXT do Hop', txtF.el), h('label', { class: 'check' }, incl, h('span', null, 'Copiar inteiros os TXT de tabelas ainda sem referência na base'))),
         h('div', { class: 'inline' }, gerar))
         : sec(4, 'Gerar complemento', `Ainda não disponível ${sys.id === 'folha' ? 'para a Folha' : `para ${sys.name}`}: o modelo não tem as chaves dos TXT do Hop. Extrair do RM e validar funcionam normalmente.`),

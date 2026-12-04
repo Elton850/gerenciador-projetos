@@ -1,6 +1,7 @@
 // Validação de Carga — dados persistidos em data.tools.loadValidator (completados na carga por ensureData, idempotente):
 //   rm:   conexões da API do RM { id, name, url, user, passwordEnc (DPAPI), createdAt, updatedAt } — a senha nunca vai à tela;
-//   last: últimas escolhas da tela (sistema, conexões, banco, coligada, períodos, pastas, tabelas) — conveniência.
+//   last: últimas escolhas da tela (sistema, conexões, banco, coligada, períodos, pastas, tabelas) — conveniência;
+//   folhaRules: regras de comparação da Folha por base de migração { [banco em minúsculas]: { tables, updatedAt } } (folha.cleanRules).
 'use strict';
 
 function ensureData(data) {
@@ -8,6 +9,7 @@ function ensureData(data) {
   const s = data.tools.loadValidator && typeof data.tools.loadValidator === 'object' ? data.tools.loadValidator : {};
   if (!Array.isArray(s.rm)) s.rm = [];
   if (!s.last || typeof s.last !== 'object') s.last = {};
+  if (!s.folhaRules || typeof s.folhaRules !== 'object' || Array.isArray(s.folhaRules)) s.folhaRules = {};
   data.tools.loadValidator = s;
   return s;
 }
@@ -27,4 +29,7 @@ function cleanLast(input = {}) {
   return out;
 }
 
-module.exports = { ensureData, publicRm, cleanLast };
+// Chave das regras: o banco da base de migração (identifica o cliente/ambiente), sem caixa.
+const rulesKey = (database) => String(database || '').trim().toLowerCase().slice(0, 128);
+
+module.exports = { ensureData, publicRm, cleanLast, rulesKey };

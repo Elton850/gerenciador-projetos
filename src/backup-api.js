@@ -1,15 +1,18 @@
 // Rotas de Backup e Restauração (Configurações → Backup e Restauração). Regras em src/backup.js.
 //   GET  /api/backup/info      último backup exportado e pastas usadas
-//   POST /api/backup/export    { password?, includeCredentials?, path?, destination? } → grava o .gpbackup (sem path: "Salvar como" do
-//                              Windows; destination 'channel': <canal>\backups\<computador>\, sempre com senha)
+//   POST /api/backup/export    { password?, includeCredentials?, path?, destination?, parts? } → grava o .gpbackup (sem path: "Salvar
+//                              como" do Windows; destination 'channel': <canal>\backups\<computador>\, sempre com senha; parts: partes
+//                              do backup — config/projects/hours, padrão todas)
 //   POST /api/backup/inspect   { path? | channelId?, password? } → valida o arquivo e devolve o resumo (sem path: seletor do Windows).
 //                              channelId = id relativo de um backup do canal (nunca caminho). Nada é gravado.
-//   POST /api/backup/import    { token }  → backup automático do estado atual → substitui tudo → confere → (falhou? volta)
+//   POST /api/backup/import    { token, parts? } → backup automático do estado atual → substitui tudo (ou só as partes escolhidas,
+//                              mantendo o resto deste computador) → confere → (falhou? volta)
 //   GET  /api/backup/missing   caminhos de disco cadastrados que não existem nesta máquina
 //   POST /api/backup/remap     { from, to? } → troca o caminho (e o que estiver dentro dele) em todo o cadastro
 //   GET  /api/backup/channel   backups no canal (todos os computadores) + ajustes do backup automático
-//   PUT  /api/backup/channel-settings { auto, keep, password?, clearPassword? } → backup automático diário no canal (senha guardada
-//                              pela DPAPI só neste usuário do Windows; nunca devolvida, auditada nem gravada em claro)
+//   PUT  /api/backup/channel-settings { auto, keep, times?, days?, parts?, password?, clearPassword? } → backup automático no canal nos
+//                              horários/dias escolhidos (sem horários: uma vez por dia), com as partes escolhidas (senha guardada pela
+//                              DPAPI só neste usuário do Windows; nunca devolvida, auditada nem gravada em claro)
 'use strict';
 const fs = require('fs');
 const os = require('os');
@@ -23,8 +26,9 @@ const { httpError, str } = require('./util');
 
 const MAX_BACKUP_BYTES = 1.5 * 1024 * 1024 * 1024;
 const PENDING_TTL_MS = 30 * 60 * 1000;
-const AUTO_CHECK_MS = 60 * 60 * 1000; // confere de hora em hora se o backup automático do dia já foi feito
+const AUTO_CHECK_MS = 60 * 1000; // confere a cada minuto se chegou um horário do backup automático (só compara datas; leve)
 const AUTO_FIRST_MS = 2 * 60 * 1000; // primeira conferência 2 min depois de abrir (não pesa na abertura)
+const AUTO_RETRY_MS = 30 * 60 * 1000; // falhou ao gerar/gravar: espera 30 min antes de tentar de novo (não refaz o backup a cada minuto)
 
 function mount(app, { store, audit, dataDir, protect, unprotect, backupsDir, appVersion = '', autoTimer = true }) {
   const backups = backupsDir || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'GerenciadorProjetos', 'backups');
@@ -45,7 +49,16 @@ function mount(app, { store, audit, dataDir, protect, unprotect, backupsDir, app
   }
   const cfg = () => store.data.settings?.backupChannel || {};
   const setCfg = (patch) => { store.data.settings = { ...(store.data.settings || {}), backupChannel: { ...cfg(), ...patch } }; store.save(); };
-  const publicCfg = () => { const c = cfg(); return { auto: !!c.auto, keep: BC.cleanKeep(c.keep ?? BC.KEEP_DEFAULT), hasPassword: !!c.passwordEnc, includeCredentials: !!c.includeCredentials, lastAutoAt: c.lastAutoAt || null, lastAutoFile: c.lastAutoFile || null, lastAutoError: c.lastAutoError || null, lastChannelAt: c.lastChannelAt || null, lastChannelFile: c.lastChannelFile || null }; };
+  const autoParts = (c) => { try { return B.cleanParts(c.parts); } catch { return [...B.PARTS]; } };
+  const autoTimes = (c) => (Array.isArray(c.times) ? c.times : []);
+  const autoDays = (c) => (Array.isArray(c.days) && c.days.length ? c.days : [...BC.ALL_DAYS]);
+  const publicCfg = () => {
+    const c = cfg(); const times = autoTimes(c);
+    const next = c.auto && times.length ? BC.nextSlot(new Date(), times, autoDays(c)) : null;
+    return { auto: !!c.auto, keep: BC.cleanKeep(c.keep ?? BC.KEEP_DEFAULT), hasPassword: !!c.passwordEnc, includeCredentials: !!c.includeCredentials,
+      times, days: autoDays(c), parts: autoParts(c), nextAt: next ? next.toISOString() : null,
+      lastAutoAt: c.lastAutoAt || null, lastAutoFile: c.lastAutoFile || null, lastAutoError: c.lastAutoError || null, lastChannelAt: c.lastChannelAt || null, lastChannelFile: c.lastChannelFile || null };
+  };
 
   app.get('/api/backup/info', (req, res) => {
     const s = store.data.settings || {};
@@ -59,16 +72,18 @@ function mount(app, { store, audit, dataDir, protect, unprotect, backupsDir, app
     const includeCredentials = !!req.body?.includeCredentials;
     if (includeCredentials && !password) throw httpError(400, 'Para incluir as senhas das conexões, proteja o backup com senha.', { code: 'PASSWORD_REQUIRED' });
     const toChannel = req.body?.destination === 'channel';
+    const parts = B.cleanParts(req.body?.parts);
+    const suffix = B.isFull(parts) ? '' : `-${parts.map((p) => B.PART_FILE[p]).join('_')}`;
     // A pasta do canal pode ser compartilhada com a equipe (configurações): backup lá só cifrado.
     if (toChannel && !password) throw httpError(400, 'Backup no canal precisa de senha: a pasta de publicação pode ser compartilhada com outras pessoas.', { code: 'PASSWORD_REQUIRED' });
     const now = new Date();
     let file;
     if (toChannel) {
       const dir = BC.targetDir(channelDir());
-      file = path.join(dir, BC.fileName(false, B.stamp(now)));
+      file = path.join(dir, BC.fileName(false, B.stamp(now), parts));
       if (working) throw httpError(409, 'Já existe um backup em andamento. Aguarde terminar.', { code: 'BACKUP_BUSY' });
     } else {
-      const name = `GerenciadorProjetos-Backup-${now.toISOString().slice(0, 10)}.gpbackup`;
+      const name = `GerenciadorProjetos-Backup-${now.toISOString().slice(0, 10)}${suffix}.gpbackup`;
       file = str(req.body?.path, 600);
       if (!file) file = await pickSaveFile({ title: 'Salvar backup completo', fileName: name, filter: 'gpbackup' });
       if (!file) return res.json({ canceled: true });
@@ -78,14 +93,14 @@ function mount(app, { store, audit, dataDir, protect, unprotect, backupsDir, app
     working = true;
     let out;
     try {
-      out = await B.createBackup({ dataDir, state: store.data, password, includeCredentials, unprotect, appVersion, prefs: req.body?.prefs, now });
+      out = await B.createBackup({ dataDir, state: store.data, password, includeCredentials, unprotect, appVersion, prefs: req.body?.prefs, parts, now });
       writeAtomic(file, out.buffer);
     } finally { working = false; }
     store.data.settings = { ...(store.data.settings || {}), lastBackupAt: now.toISOString(), lastBackupFile: path.basename(file), lastBackupAppVersion: appVersion };
     if (toChannel) store.data.settings.backupChannel = { ...cfg(), lastChannelAt: now.toISOString(), lastChannelFile: path.basename(file) };
     store.save();
-    audit.log({ action: toChannel ? 'backup-canal-salvo' : 'backup-exportado', protegido: !!password, senhasIncluidas: out.manifest.includesCredentials, arquivos: out.manifest.files.length });
-    res.json({ file, size: out.buffer.length, encrypted: !!password, includesCredentials: out.manifest.includesCredentials, sections: out.manifest.sections, credentialProblems: out.credentialProblems.length, channel: toChannel });
+    audit.log({ action: toChannel ? 'backup-canal-salvo' : 'backup-exportado', protegido: !!password, senhasIncluidas: out.manifest.includesCredentials, arquivos: out.manifest.files.length, partes: B.partsLabel(parts) });
+    res.json({ file, size: out.buffer.length, encrypted: !!password, includesCredentials: out.manifest.includesCredentials, sections: out.manifest.sections, parts, credentialProblems: out.credentialProblems.length, channel: toChannel });
   });
 
   app.post('/api/backup/inspect', async (req, res) => {
@@ -113,6 +128,12 @@ function mount(app, { store, audit, dataDir, protect, unprotect, backupsDir, app
     if (!pending || pending.token !== req.body?.token || Date.now() - pending.at > PENDING_TTL_MS) throw httpError(409, 'Selecione e valide o arquivo de backup de novo.', { code: 'BACKUP_NOT_VALIDATED' });
     if (working) throw httpError(409, 'Há um backup no canal em andamento. Aguarde terminar e importe de novo.', { code: 'BACKUP_BUSY' });
     const { pkg, file } = pending;
+    // partes a restaurar: as escolhidas (padrão: todas as do backup). Todas as partes = substitui tudo (caminho de sempre).
+    let parts;
+    try { parts = req.body?.parts === undefined ? [...pkg.parts] : B.cleanParts(req.body.parts); } catch (e) { throw httpError(400, e.message, { code: e.code }); }
+    if (!parts.every((p) => pkg.parts.includes(p))) throw httpError(400, 'Este backup não contém todas as partes escolhidas.', { code: 'PARTS_NOT_IN_BACKUP' });
+    const full = B.isFull(parts);
+    if (!full && !B.preview(pkg).partialRestore) throw httpError(400, 'Este backup é de outro esquema de dados: restaure-o por completo (todas as partes).', { code: 'PARTIAL_SCHEMA' });
     pending = null;
     working = true;
     try {
@@ -122,13 +143,15 @@ function mount(app, { store, audit, dataDir, protect, unprotect, backupsDir, app
       const safety = path.join(backups, `antes-importacao-${B.stamp(now)}.gpbackup`);
       const snap = await B.createBackup({ dataDir, state: store.data, localSnapshot: true, unprotect, appVersion, now });
       writeAtomic(safety, snap.buffer);
-      // 2. monta, confere e troca as pastas
-      const { previous, restoredDocs } = await B.stageAndSwap({ dataDir, pkg, protect, now });
+      // 2. monta, confere e troca as pastas (tudo, ou só as partes escolhidas sobre os dados atuais)
+      const { previous, restoredDocs, expected } = full ? await B.stageAndSwap({ dataDir, pkg, protect, now })
+        : await B.stageAndSwapParts({ dataDir, pkg, parts, current: store.data, protect, now });
       // 3. confere o que ficou no disco (antes de migrar) e recarrega (aplica migrações de esquema, se o backup for de versão anterior);
       //    qualquer falha volta ao estado anterior
       let check;
       try {
-        check = B.compareAfterImport(dataDir, JSON.parse(fs.readFileSync(path.join(dataDir, 'projects.json'), 'utf8')), pkg);
+        const onDisk = JSON.parse(fs.readFileSync(path.join(dataDir, 'projects.json'), 'utf8'));
+        check = full ? B.compareAfterImport(dataDir, onDisk, pkg) : B.compareAfterParts(dataDir, onDisk, expected, parts);
         if (check.diffs.length) throw new Error(`${check.diffs.length} diferença(s) depois da importação`);
         store.reload();
       } catch (e) {
@@ -137,8 +160,8 @@ function mount(app, { store, audit, dataDir, protect, unprotect, backupsDir, app
         throw httpError(500, `A importação foi desfeita e os dados anteriores foram mantidos (${e.message}).`, { code: 'IMPORT_ROLLED_BACK' });
       }
       if (previous) fs.rmSync(previous, { recursive: true, force: true });
-      audit.log({ action: 'backup-importado', arquivo: path.basename(file), projetos: store.data.projects.length, copiaDeSeguranca: path.basename(safety) });
-      res.json({ ok: true, safetyBackup: safety, comparison: check, restoredDocuments: restoredDocs.length, prefs: pkg.prefs || {},
+      audit.log({ action: 'backup-importado', arquivo: path.basename(file), partes: B.partsLabel(parts), projetos: store.data.projects.length, copiaDeSeguranca: path.basename(safety) });
+      res.json({ ok: true, parts, full, safetyBackup: safety, comparison: check, restoredDocuments: restoredDocs.length, prefs: parts.includes('config') ? pkg.prefs || {} : {},
         migrationsApplied: store.lastMigration?.applied || [],
         missingPaths: B.missingPaths(store.data), connectionsWithoutPassword: B.connectionsWithoutPassword(store.data) });
     } finally { working = false; }
@@ -169,7 +192,12 @@ function mount(app, { store, audit, dataDir, protect, unprotect, backupsDir, app
 
   app.put('/api/backup/channel-settings', async (req, res) => {
     const b = req.body || {};
-    const patch = { keep: BC.cleanKeep(b.keep ?? cfg().keep ?? BC.KEEP_DEFAULT), includeCredentials: !!b.includeCredentials };
+    const patch = { keep: BC.cleanKeep(b.keep ?? cfg().keep ?? BC.KEEP_DEFAULT), includeCredentials: !!b.includeCredentials, lastAutoErrorAt: null };
+    try {
+      if (b.times !== undefined) patch.times = BC.cleanTimes(b.times);
+      if (b.days !== undefined) patch.days = BC.cleanDays(b.days);
+      if (b.parts !== undefined) patch.parts = B.cleanParts(b.parts);
+    } catch (e) { throw httpError(400, e.message, { code: e.code }); }
     if (b.clearPassword) patch.passwordEnc = null;
     if (b.password) patch.passwordEnc = await protect(checkPassword(String(b.password)));
     const hasPassword = patch.passwordEnc !== undefined ? !!patch.passwordEnc : !!cfg().passwordEnc;
@@ -177,30 +205,34 @@ function mount(app, { store, audit, dataDir, protect, unprotect, backupsDir, app
     if (patch.auto && !hasPassword) throw httpError(400, 'Para o backup automático no canal, defina a senha dos backups (eles são sempre cifrados).', { code: 'PASSWORD_REQUIRED' });
     if (patch.auto) channelDir(); // o canal precisa estar escolhido e acessível agora
     setCfg(patch);
-    audit.log({ action: 'backup-canal-ajustado', automatico: patch.auto, manter: patch.keep, senhaDefinida: hasPassword, senhasIncluidas: patch.includeCredentials });
+    const now = { ...cfg(), ...patch };
+    audit.log({ action: 'backup-canal-ajustado', automatico: patch.auto, manter: patch.keep, horarios: autoTimes(now).join(', ') || 'uma vez por dia', dias: autoDays(now).length === 7 ? 'todos' : autoDays(now).join(','), partes: B.partsLabel(autoParts(now)), senhaDefinida: hasPassword, senhasIncluidas: patch.includeCredentials });
     res.json({ settings: publicCfg() });
   });
 
-  // Backup automático diário no canal: roda sozinho (2 min depois de abrir e de hora em hora) quando ligado, com a senha guardada pela
-  // DPAPI. Canal inacessível (Drive fechado) = tenta de novo na próxima hora; erro fica em lastAutoError (mostrado na tela).
+  // Backup automático no canal: roda sozinho quando ligado (confere 2 min depois de abrir e a cada minuto; faz nos horários escolhidos
+  // ou, sem horários, uma vez por dia), com a senha guardada pela DPAPI. Canal inacessível (Drive fechado) = tenta de novo depois;
+  // erro fica em lastAutoError (mostrado na tela).
   async function autoTick(now = new Date()) {
     const c = cfg();
     if (working || !BC.autoDue(c, now.getTime())) return { skipped: true };
+    if (c.lastAutoErrorAt && now.getTime() - Date.parse(c.lastAutoErrorAt) < AUTO_RETRY_MS && now.getTime() >= Date.parse(c.lastAutoErrorAt)) return { skipped: true, reason: 'espera' };
     const dir = channel();
     if (!dir || !fs.existsSync(dir)) { if (c.lastAutoError !== 'canal inacessível') setCfg({ lastAutoError: 'canal inacessível' }); return { skipped: true, reason: 'canal' }; }
     working = true;
     try {
       let password;
-      try { password = await unprotect(c.passwordEnc); } catch { setCfg({ lastAutoError: 'senha dos backups ilegível neste usuário do Windows: defina de novo' }); return { error: true }; }
-      const out = await B.createBackup({ dataDir, state: store.data, password, includeCredentials: !!c.includeCredentials, unprotect, appVersion, now });
-      const file = path.join(BC.targetDir(dir, { auto: true }), BC.fileName(true, B.stamp(now)));
+      try { password = await unprotect(c.passwordEnc); } catch { setCfg({ lastAutoError: 'senha dos backups ilegível neste usuário do Windows: defina de novo', lastAutoErrorAt: now.toISOString() }); return { error: true }; }
+      const parts = autoParts(c);
+      const out = await B.createBackup({ dataDir, state: store.data, password, includeCredentials: !!c.includeCredentials, unprotect, appVersion, parts, now });
+      const file = path.join(BC.targetDir(dir, { auto: true }), BC.fileName(true, B.stamp(now), parts));
       BC.writeAtomic(file, out.buffer);
       const removed = BC.pruneAuto(dir, c.keep ?? BC.KEEP_DEFAULT);
-      setCfg({ lastAutoAt: now.toISOString(), lastAutoFile: path.basename(file), lastAutoError: null });
-      audit.log({ action: 'backup-canal-automatico', arquivos: out.manifest.files.length, removidosAntigos: removed.length });
+      setCfg({ lastAutoAt: now.toISOString(), lastAutoFile: path.basename(file), lastAutoError: null, lastAutoErrorAt: null });
+      audit.log({ action: 'backup-canal-automatico', arquivos: out.manifest.files.length, partes: B.partsLabel(parts), removidosAntigos: removed.length });
       return { file, removed };
     } catch (e) {
-      setCfg({ lastAutoError: String(e.message || e).slice(0, 200) });
+      setCfg({ lastAutoError: String(e.message || e).slice(0, 200), lastAutoErrorAt: now.toISOString() });
       return { error: true };
     } finally { working = false; }
   }

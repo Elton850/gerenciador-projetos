@@ -14,16 +14,35 @@ A senha do backup **não é guardada** em lugar nenhum: sem ela o arquivo não a
 
 ## Backup no canal (Google Drive) — sem copiar à mão
 O **canal** é a pasta de publicação escolhida em **Configurações → Atualizações** (ex.: `G:\Meu Drive\GerenciadorProjetos-canal`).
-- **Salvar no canal** (mesmo card do Exportar): grava direto em `<canal>ackups\<COMPUTADOR>\GerenciadorProjetos-Backup-AAAAMMDD-HHMMSS.gpbackup`.
+- **Salvar no canal** (mesmo card do Exportar): grava direto em `<canal>\backups\<COMPUTADOR>\GerenciadorProjetos-Backup-AAAAMMDD-HHMMSS[-partes].gpbackup`.
   **Sempre com senha**: a pasta do canal pode ser compartilhada (configurações da equipe). O app nunca apaga backups manuais.
-- **Backup automático no canal** (card próprio): ligado, faz **um por dia** com o app aberto (primeira conferência ~2 min depois de
-  abrir, depois de hora em hora) em `<canal>ackups\<COMPUTADOR>uto\` e mantém só os **N mais novos** (3 a 60, padrão 10).
+- **Backup automático no canal** (card próprio; v1.30.0): ligado, faz nos **horários escolhidos** (até 12, ex.: `12:00, 18:00`) nos
+  **dias da semana** marcados, com as **partes** marcadas (abaixo). Sem horários: **um por dia** (como antes). O app confere a cada
+  minuto (primeira vez ~2 min depois de abrir); fechado no horário = faz **um** ao abrir. Grava em
+  `<canal>\backups\<COMPUTADOR>\auto\` e mantém só os **N mais novos** (3 a 60, padrão 10). Falhou ao gravar: espera 30 min.
   A senha dos automáticos fica guardada **protegida pela DPAPI** (só este usuário do Windows abre; nunca volta para a tela).
-  Drive fechado/canal inacessível: não grava, mostra “canal inacessível” e tenta de novo na hora seguinte.
+  Drive fechado/canal inacessível: não grava, mostra “canal inacessível” e tenta de novo depois.
 - **Restaurar do canal…** (card Restauração): lista os backups do canal de **todos os computadores** (mais novo primeiro), escolhe →
   senha → mesmo resumo e confirmação do Importar. A tela escolhe pelo id relativo (`backups/PC/arquivo`), nunca por caminho do disco.
 - Gravação atômica (temporário + renomear): o Drive nunca sincroniza um backup pela metade. O app nunca cria a pasta do canal.
 - Auditoria: `backup-canal-salvo`, `backup-canal-automatico`, `backup-canal-ajustado` (só metadados).
+
+## Partes do backup (v1.30.0)
+Cada backup (manual ou automático) leva **tudo** ou só as partes marcadas:
+
+| Parte | O que leva |
+|---|---|
+| Configurações e cadastros | ciclos, estágios, checklists e itens (modelos), tipos, sistemas de origem, responsáveis, conexões, documentos e modelos (com os arquivos), modelos de e-mail e imagens, ferramentas, Workspace, ajustes, preferências da tela, auditoria |
+| Projetos | projetos (cronograma, checklists, contatos, bases, planilhas…), scripts SQL (com versões), evidências do checklist, lembretes, comunicações e documentos gerados |
+| Controle de Horas | jornada, apontamentos, cronômetros, observações e seus anexos (`evidencias/horas`) |
+
+- Toda chave do estado e todo arquivo pertence a **uma** parte (`src/backup.js` `partOfKey`/`partOfFile`); o que não é de projetos nem de
+  horas é configuração — um campo novo nunca fica fora de um backup completo.
+- Backup parcial: nome com sufixo (`-horas`, `-projetos_horas`…) e **formato 2** no manifesto (`parts`). Versões anteriores do app
+  recusam o formato 2 (elas substituiriam tudo e apagariam o que não veio). Backup completo continua no formato 1.
+- **Restaurar** tudo ou só algumas partes (das que o backup tem): só as marcadas são trocadas; o resto deste computador fica como está
+  (`stageAndSwapParts`: mesma troca de pastas, conferência e desfazer da importação completa). Restaurar parcial exige o mesmo esquema
+  de dados do app; backup de esquema anterior só restaura completo.
 
 ## Importar (outra máquina ou a mesma)
 1. Instale/copie o aplicativo e abra (começa vazio).
@@ -36,7 +55,7 @@ O **canal** é a pasta de publicação escolhida em **Configurações → Atuali
 5. **Caminhos que não existem nesta máquina** (pasta do projeto, bases, Workspace…) aparecem em lista: “Escolher nova pasta…” troca o caminho
    e tudo o que estiver dentro dele. Os demais dados já estão restaurados.
 
-A importação **substitui** todos os dados atuais (não mescla duas máquinas).
+A importação **substitui** os dados atuais — todos, ou só as partes marcadas (não mescla registros de duas máquinas dentro de uma parte).
 
 ## O que entra
 | Entra | Detalhe |
@@ -76,9 +95,10 @@ internas, a pasta de publicação de atualizações (escolha de novo na máquina
 .gpbackup sem senha = ZIP:  manifest.json · data/projects.json · data/<pastas da aplicação> · documentos/<id>/<arquivo>
 .gpbackup com senha = "GPBACKUP-ENC1\n" + tamanho do cabeçalho + cabeçalho JSON (scrypt N/r/p/sal, iv) + AES-256-GCM(ZIP acima) + tag
                        (o cabeçalho é autenticado junto: AAD)
-manifest.json = { format: "GerenciadorProjetosBackup", version: 1, appVersion, createdAt, encrypted, includesCredentials,
-                  sections: {projects, cycles, …}, documents: [...], files: [{ path, size, sha256 }] }
+manifest.json = { format: "GerenciadorProjetosBackup", version: 1 (completo) | 2 (parcial), parts: ["config","projects","hours"],
+                  appVersion, createdAt, encrypted, includesCredentials, sections: {projects, cycles, …}, documents: [...],
+                  files: [{ path, size, sha256 }] }
 ```
-O manifesto também traz `appVersion` (versão do aplicativo que gerou) e `schemaVersion` (esquema dos dados). Formato novo (versão 2+) ou
+O manifesto também traz `appVersion` (versão do aplicativo que gerou) e `schemaVersion` (esquema dos dados). Formato mais novo que o app (hoje: 3+) ou
 dados de esquema mais novo que o aplicativo: recusado com mensagem clara (“atualize o aplicativo”). Backup de esquema **anterior**: importado
 e migrado na hora (src/migrations.js), com a cópia `projects.json.antes-esquema-<n>.bak`. Tela: “Último backup” mostra data, arquivo e versão.

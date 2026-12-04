@@ -188,7 +188,8 @@ require('./src/reminders-api').mount(app, { store });
 // Central de Cronogramas: visão consolidada (calendário, linha do tempo, próximos prazos) sobre os mesmos prazos (src/schedule-api.js).
 require('./src/schedule-api').mount(app, { store, getProject, publicProject });
 // Backup e Restauração: exportar tudo para um arquivo .gpbackup e importar em outra máquina (src/backup.js)
-require('./src/backup-api').mount(app, { store, audit, dataDir: DATA_DIR, protect, unprotect, backupsDir: process.env.GP_BACKUP_DIR, appVersion: require('./package.json').version });
+// Backup automático no canal: timer desligado com GP_BACKUP_AUTO=0 (testes chamam app.locals.backupAutoTick direto).
+app.locals.backupAutoTick = require('./src/backup-api').mount(app, { store, audit, dataDir: DATA_DIR, protect, unprotect, backupsDir: process.env.GP_BACKUP_DIR, appVersion: require('./package.json').version, autoTimer: process.env.GP_BACKUP_AUTO !== '0' }).autoTick;
 // Atualizações do aplicativo e sincronização de configurações pelo canal de publicação (src/updates.js, src/config-sync.js)
 require('./src/updates-api').mount(app, { store, audit, dataDir: DATA_DIR, protect, unprotect, backupsDir: process.env.GP_BACKUP_DIR, appVersion: require('./package.json').version, onQuit: () => process.emit('gp-quit-for-update') });
 // Hub de Dados: planilha de gerenciamento → banco compartilhado (Postgres) e projetos do banco ↔ projetos locais (src/hub-api.js).

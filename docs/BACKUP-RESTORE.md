@@ -1,7 +1,8 @@
 # BACKUP-RESTORE — levar tudo para outra máquina
 
 > O aplicativo é **local**: tudo fica na pasta `data\` (ao lado da pasta do aplicativo). Para mudar de máquina ou guardar uma cópia:
-> **Configurações → Backup e Restauração**. Código: `src/backup.js` (regras) · `src/backup-api.js` (rotas) · `public/backup.js` (tela).
+> **Configurações → Backup e Restauração**. Código: `src/backup.js` (regras) · `src/backup-channel.js` (backup no canal) ·
+> `src/backup-api.js` (rotas) · `public/backup.js` (tela).
 
 ## Exportar
 1. **Configurações → Backup e Restauração → Exportar tudo**.
@@ -10,6 +11,19 @@
 3. Escolha onde salvar. Sai **um arquivo**: `GerenciadorProjetos-Backup-AAAA-MM-DD.gpbackup`.
 
 A senha do backup **não é guardada** em lugar nenhum: sem ela o arquivo não abre. Anote-a no seu gerenciador de senhas.
+
+## Backup no canal (Google Drive) — sem copiar à mão
+O **canal** é a pasta de publicação escolhida em **Configurações → Atualizações** (ex.: `G:\Meu Drive\GerenciadorProjetos-canal`).
+- **Salvar no canal** (mesmo card do Exportar): grava direto em `<canal>ackups\<COMPUTADOR>\GerenciadorProjetos-Backup-AAAAMMDD-HHMMSS.gpbackup`.
+  **Sempre com senha**: a pasta do canal pode ser compartilhada (configurações da equipe). O app nunca apaga backups manuais.
+- **Backup automático no canal** (card próprio): ligado, faz **um por dia** com o app aberto (primeira conferência ~2 min depois de
+  abrir, depois de hora em hora) em `<canal>ackups\<COMPUTADOR>uto\` e mantém só os **N mais novos** (3 a 60, padrão 10).
+  A senha dos automáticos fica guardada **protegida pela DPAPI** (só este usuário do Windows abre; nunca volta para a tela).
+  Drive fechado/canal inacessível: não grava, mostra “canal inacessível” e tenta de novo na hora seguinte.
+- **Restaurar do canal…** (card Restauração): lista os backups do canal de **todos os computadores** (mais novo primeiro), escolhe →
+  senha → mesmo resumo e confirmação do Importar. A tela escolhe pelo id relativo (`backups/PC/arquivo`), nunca por caminho do disco.
+- Gravação atômica (temporário + renomear): o Drive nunca sincroniza um backup pela metade. O app nunca cria a pasta do canal.
+- Auditoria: `backup-canal-salvo`, `backup-canal-automatico`, `backup-canal-ajustado` (só metadados).
 
 ## Importar (outra máquina ou a mesma)
 1. Instale/copie o aplicativo e abra (começa vazio).

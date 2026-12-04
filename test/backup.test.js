@@ -15,7 +15,8 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gp-backup-'));
 const PORT = 4470;
 const DATA = path.join(tmp, 'data');
 const EXT = path.join(tmp, 'externo'); // arquivos fora da pasta de dados (documento cadastrado)
-Object.assign(process.env, { PORT: String(PORT), GP_DATA_DIR: DATA, GP_BACKUP_DIR: path.join(tmp, 'backups') });
+Object.assign(process.env, { PORT: String(PORT), GP_DATA_DIR: DATA, GP_BACKUP_DIR: path.join(tmp, 'backups'), GP_BACKUP_AUTO: '0' });
+const CANAL = path.join(tmp, 'canal'); // pasta de publicação fictícia (nunca o canal real)
 
 const CANARY = 'Projeto Canario Backup';
 const SQL_PASS = 'Senha-Banco-Ficticia-42';
@@ -276,4 +277,103 @@ test('backup de versão anterior (sem esquema): importa e aplica as migrações;
   assert.equal(store.data.schemaVersion, 1);
   assert.deepEqual(r.prefs, { 'gp-theme': 'dark', 'gp-ui': '{"menuMin":true}' });
   assert.equal(r.comparison.diffs.length, 0);
+});
+
+// ---------- Backup no canal (pasta de publicação fictícia) ----------
+const BC = require('../src/backup-channel');
+
+test('canal: sem pasta escolhida ou inacessível → erro claro; nada é criado', async () => {
+  store.data.settings.updateChannel = ''; store.save();
+  let r = await api('POST', '/api/backup/export', { destination: 'channel', password: PKG_PASS });
+  assert.equal(r.json.code, 'CHANNEL_MISSING');
+  store.data.settings.updateChannel = CANAL; store.save(); // ainda não existe (Drive "fechado")
+  r = await api('POST', '/api/backup/export', { destination: 'channel', password: PKG_PASS });
+  assert.equal(r.json.code, 'CHANNEL_NOT_FOUND');
+  assert.ok(!fs.existsSync(CANAL), 'o app nunca cria a pasta do canal');
+  const ch = ok(await api('GET', '/api/backup/channel'));
+  assert.equal(ch.channelExists, false); assert.deepEqual(ch.backups, []);
+});
+
+test('canal: salvar exige senha; grava cifrado em backups\\<computador>\\ e aparece na lista', async () => {
+  fs.mkdirSync(CANAL, { recursive: true });
+  assert.equal((await api('POST', '/api/backup/export', { destination: 'channel' })).json.code, 'PASSWORD_REQUIRED');
+  assert.equal((await api('POST', '/api/backup/export', { destination: 'channel', password: 'curta' })).json.code, 'WEAK_PASSWORD');
+  const r = ok(await api('POST', '/api/backup/export', { destination: 'channel', password: PKG_PASS }));
+  assert.equal(r.channel, true); assert.equal(r.encrypted, true);
+  assert.equal(path.dirname(r.file), path.join(CANAL, 'backups', BC.computerFolder()));
+  assert.match(path.basename(r.file), /^GerenciadorProjetos-Backup-\d{8}-\d{6}\.gpbackup$/);
+  const buf = fs.readFileSync(r.file);
+  assert.ok(B.isEncrypted(buf)); assert.ok(!buf.includes(Buffer.from(CANARY)));
+  assert.ok(!fs.readdirSync(path.dirname(r.file)).some((n) => n.endsWith('.tmp')), 'sem temporário sobrando');
+  const ch = ok(await api('GET', '/api/backup/channel'));
+  assert.equal(ch.backups.length, 1);
+  assert.deepEqual([ch.backups[0].computer, ch.backups[0].auto, ch.backups[0].encrypted], [BC.computerFolder(), false, true]);
+  assert.equal(ch.settings.lastChannelFile, path.basename(r.file));
+  assert.ok(!JSON.stringify(ch.backups).includes(JSON.stringify(CANAL).slice(1, -1)), 'a lista não expõe caminho absoluto');
+});
+
+test('canal: restaurar pelo id (com senha) importa; id fora do padrão / com ".." é recusado', async () => {
+  const ch = ok(await api('GET', '/api/backup/channel'));
+  const id = ch.backups[0].id;
+  for (const bad of ['../projects.json', 'backups/../../x.gpbackup', 'backups/PC/../../GerenciadorProjetos-Backup-20260101-000000.gpbackup', 'C:\\x.gpbackup', `backups\\${BC.computerFolder()}\\${ch.backups[0].name}`]) {
+    assert.equal((await api('POST', '/api/backup/inspect', { channelId: bad })).json.code, 'BACKUP_ID_INVALID', bad);
+  }
+  let r = ok(await api('POST', '/api/backup/inspect', { channelId: id }));
+  assert.equal(r.needsPassword, true); assert.equal(r.channelId, id); assert.equal(r.path, undefined, 'não devolve caminho do disco');
+  assert.equal((await api('POST', '/api/backup/inspect', { channelId: id, password: 'Senha-Errada-123' })).json.code, 'BAD_PASSWORD');
+  r = ok(await api('POST', '/api/backup/inspect', { channelId: id, password: PKG_PASS }));
+  assert.equal(r.sections.projects, 1);
+  const done = ok(await api('POST', '/api/backup/import', { token: r.token }));
+  assert.equal(done.comparison.diffs.length, 0);
+  assert.equal(store.data.projects[0].name, CANARY);
+});
+
+test('canal: backup automático diário — senha guardada pela DPAPI (nunca devolvida), mantém os N mais novos, manuais intocados', async () => {
+  assert.equal((await api('PUT', '/api/backup/channel-settings', { auto: true })).json.code, 'PASSWORD_REQUIRED');
+  let s = ok(await api('PUT', '/api/backup/channel-settings', { auto: true, keep: 1, password: PKG_PASS })).settings;
+  assert.deepEqual([s.auto, s.keep, s.hasPassword], [true, BC.KEEP_MIN, true], 'keep fica entre 3 e 60');
+  assert.ok(!JSON.stringify(s).includes(PKG_PASS));
+  assert.ok(!fs.readFileSync(path.join(DATA, 'projects.json'), 'utf8').includes(PKG_PASS), 'senha não fica em texto no projects.json');
+  const tick = app.locals.backupAutoTick;
+  const t0 = Date.parse('2026-12-01T08:00:00Z');
+  const made = [];
+  for (let i = 0; i < 5; i++) {
+    const r = await tick(new Date(t0 + i * 24 * 3600 * 1000));
+    assert.ok(r.file, JSON.stringify(r)); made.push(path.basename(r.file));
+    assert.equal((await tick(new Date(t0 + i * 24 * 3600 * 1000 + 3600 * 1000))).skipped, true, 'uma vez por dia');
+  }
+  const autoDir = path.join(CANAL, 'backups', BC.computerFolder(), 'auto');
+  assert.deepEqual(fs.readdirSync(autoDir).sort(), made.slice(-3).sort(), 'só os 3 mais novos');
+  assert.equal(fs.readdirSync(path.dirname(autoDir)).filter((n) => n.endsWith('.gpbackup')).length, 1, 'o manual continua lá');
+  // o automático abre com a senha definida
+  const pkg = await B.readBackup(fs.readFileSync(path.join(autoDir, made[4])), PKG_PASS);
+  assert.equal(pkg.needsPassword, undefined); assert.equal(pkg.manifest.sections.projects, 1);
+  s = ok(await api('GET', '/api/backup/channel')).settings;
+  assert.equal(s.lastAutoFile, made[4]); assert.equal(s.lastAutoError, null);
+  // canal inacessível: não grava, registra o motivo e tenta de novo depois
+  const away = CANAL + '-fora';
+  fs.renameSync(CANAL, away);
+  assert.equal((await tick(new Date(t0 + 6 * 24 * 3600 * 1000))).reason, 'canal');
+  assert.equal(ok(await api('GET', '/api/backup/channel')).settings.lastAutoError, 'canal inacessível');
+  fs.renameSync(away, CANAL);
+  assert.ok((await tick(new Date(t0 + 6 * 24 * 3600 * 1000))).file);
+  // desligar e trocar keep sem reenviar a senha mantém a senha
+  s = ok(await api('PUT', '/api/backup/channel-settings', { auto: false, keep: 20 })).settings;
+  assert.deepEqual([s.auto, s.keep, s.hasPassword], [false, 20, true]);
+  assert.equal((await tick(new Date(t0 + 9 * 24 * 3600 * 1000))).skipped, true, 'desligado não roda');
+  s = ok(await api('PUT', '/api/backup/channel-settings', { auto: false, clearPassword: true })).settings;
+  assert.equal(s.hasPassword, false);
+});
+
+test('canal: nome da pasta do computador é seguro; lista ignora arquivos fora do padrão', () => {
+  assert.equal(BC.computerFolder('PC Elton/..\\x'), 'PC_Elton_.._x');
+  assert.equal(BC.computerFolder('..'), 'COMPUTADOR');
+  assert.equal(BC.computerFolder('Notebook-São'), 'Notebook-Sao');
+  const pc = path.join(CANAL, 'backups', 'OUTRO');
+  fs.mkdirSync(pc, { recursive: true });
+  fs.writeFileSync(path.join(pc, 'GerenciadorProjetos-Backup-20261202-101500.gpbackup'), 'x');
+  fs.writeFileSync(path.join(pc, 'qualquer.gpbackup'), 'x');
+  fs.writeFileSync(path.join(pc, 'GerenciadorProjetos-Backup-20261202-101500.gpbackup.123.tmp'), 'x');
+  const l = BC.list(CANAL, { isEncrypted: B.isEncrypted }).filter((b) => b.computer === 'OUTRO');
+  assert.deepEqual(l.map((b) => [b.name, b.encrypted]), [['GerenciadorProjetos-Backup-20261202-101500.gpbackup', false]]);
 });

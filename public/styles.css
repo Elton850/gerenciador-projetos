@@ -1834,3 +1834,12 @@ p.lv-callout { padding-left: 12px; }
 .lv-dl > * { display: inline-flex; vertical-align: middle; }
 .lv-dl > * + * { margin-left: 4px; }
 .lv-dl .lv-dl-sel { width: auto; font-size: 12px; padding: 1px 4px; height: auto; }
+/* Validação de Carga (Folha): campos a mais e SQL da comparação */
+.lv-rule-tools { margin-left: auto; display: inline-flex; gap: 12px; align-items: baseline; }
+.lv-field.extra { border: 1px dashed var(--accent); }
+.lv-x { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 14px; line-height: 1; }
+.lv-x:hover { color: var(--bad-text); }
+.lv-add:empty { display: none; }
+.lv-add .lv-excl-row select { width: auto; flex: none; font-size: 12px; padding: 1px 4px; }
+.lv-add input.lv-rmcol { width: 12em; flex: none; font-size: 12px; padding: 2px 6px; text-transform: uppercase; }
+pre.code.lv-sqlview { max-height: 60vh; }

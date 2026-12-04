@@ -32,6 +32,45 @@ const MAX_EXCLUDE = 5;
 const TOL_MIN = 0.000001;
 const TOL_MAX = 1e9;
 
+// ---------- Campos a mais (por base) ----------
+// A base pode comparar campos além do modelo: coluna do RM (identificador simples: vai na consulta do RM, que tem de rodar em
+// SQL Server e Oracle) × coluna da carga (nome como está na ZMIGRA) × tipo. Sempre campo de VALOR (nunca chave: a chave decide
+// FALTA × DIVERGE e o TXT complementar). Entra na próxima extração (Conferir monta a consulta do RM com ele); até lá a cópia do
+// RM não tem a coluna e a validação avisa “extraia de novo”.
+const KINDS = ['int', 'text', 'num', 'date'];
+const KIND_LABEL = { int: 'inteiro', text: 'texto', num: 'número', date: 'data' };
+const RM_COL_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
+const SRC_COL_RE = /^[^\u0000-\u001f\u007f[\]]{1,128}$/u;
+const MAX_EXTRA = 15;
+function cleanExtra(t, list) {
+  if (list === undefined || list === null) return [];
+  if (!Array.isArray(list)) throw fail(`${t.table}: campos a mais inválidos.`);
+  const out = [];
+  for (const e of list) {
+    const rm = String((e && e.rm) || '').trim().toUpperCase();
+    const src = String((e && e.src) || '').trim();
+    const kind = String((e && e.kind) || '');
+    if (!rm && !src) continue;
+    if (!RM_COL_RE.test(rm)) throw fail(`${t.table}: coluna do RM “${rm || '(vazia)'}” inválida (letras, números e _; começa com letra; até 64).`);
+    if (!SRC_COL_RE.test(src)) throw fail(`${t.table}.${rm}: informe a coluna da carga (até 128 caracteres, sem colchetes).`);
+    if (!KINDS.includes(kind)) throw fail(`${t.table}.${rm}: escolha o tipo (inteiro, texto, número ou data).`);
+    if (t.folha.fields.some((f) => f.rm === rm)) throw fail(`${t.table}: ${rm} já faz parte do modelo.`);
+    if (out.some((x) => x.rm === rm)) throw fail(`${t.table}: ${rm} repetido nos campos a mais.`);
+    out.push({ rm, src, kind });
+  }
+  if (out.length > MAX_EXTRA) throw fail(`${t.table}: no máximo ${MAX_EXTRA} campos a mais.`);
+  return out;
+}
+// Modelo efetivo da tabela na base: campos do modelo + campos a mais das regras (valor, modo padrão exato).
+function withExtra(def, rules) {
+  const tr = (rules && rules.tables && rules.tables[def.table]) || {};
+  const extra = Array.isArray(tr.extra) ? tr.extra : [];
+  if (!extra.length) return def;
+  return { ...def, fields: [...def.fields, ...extra.map((e) => ({ rm: e.rm, src: e.src, kind: e.kind, key: false, mode: 'exato', extra: true }))] };
+}
+// Consulta do RM da tabela: só as colunas dos campos + a coligada (sintaxe comum a SQL Server e Oracle).
+const rmSqlOf = (table, fields) => `SELECT\n${fields.map((f) => `  ${f.rm}`).join(',\n')}\nFROM ${table}\nWHERE CODCOLIGADA = {{CODCOLIGADA}}`;
+
 // Entrada da tela → regras limpas (só o que difere do padrão do modelo). Campo/modo/valor fora do permitido = erro claro.
 function cleanRules(input, tables) {
   const out = { tables: {} };
@@ -39,7 +78,10 @@ function cleanRules(input, tables) {
   for (const t of tables) {
     const r = src[t.table];
     if (!r || typeof r !== 'object' || !t.folha) continue;
-    const def = t.folha; const tr = {}; const fields = {};
+    const tr = {}; const fields = {};
+    const extra = cleanExtra(t, r.extra);
+    if (extra.length) tr.extra = extra;
+    const def = withExtra(t.folha, { tables: { [t.table]: { extra } } });
     for (const f of def.fields) {
       const x = r.fields && typeof r.fields === 'object' ? r.fields[f.rm] : null;
       if (!x || typeof x !== 'object') continue;
@@ -74,6 +116,7 @@ function cleanRules(input, tables) {
 function describeRules(def, rules) {
   const tr = (rules && rules.tables && rules.tables[def.table]) || {};
   const out = [];
+  for (const e of tr.extra || []) out.push(`+ ${e.rm} × carga “${e.src}” (${KIND_LABEL[e.kind]})`);
   for (const [col, x] of Object.entries(tr.fields || {})) out.push(`${col}: ${x.mode === 'tolerancia' ? `tolerância ${String(x.tol).replace('.', ',')}` : MODE_LABEL[x.mode]}`);
   for (const e of tr.exclude || []) out.push(`ignora ${e.field} em ${e.values.length > 6 ? `${e.values.slice(0, 6).join(', ')}… (${e.values.length})` : e.values.join(', ')}`);
   return out;
@@ -127,7 +170,8 @@ function assertRead(sql, what) {
 // def: item .folha do modelo; zCols/rmCols: [{ name, type }] na ordem das colunas (sys.columns); coligadas: lista ou null;
 // rmEmpty: o RM não tem linhas nas coligadas (toda a carga é FALTA, sem comparar com cópia antiga).
 // Devolve { error } ou { sql: { carga, excluded, falta, diverge, dup }, outColumns, txt, keyCols, compared, warnings, notes, scoped }.
-function build(def, { zCols, rmCols = [], coligadas = null, rules = null, rmEmpty = false }) {
+function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEmpty = false }) {
+  const def = withExtra(model, rules);
   const Zr = resolver(zCols); const Rr = resolver(rmCols);
   const tr = (rules && rules.tables && rules.tables[def.table]) || {};
   const warnings = []; const notes = [];
@@ -266,4 +310,4 @@ function txtName(source, coligada) {
 const publicModel = (tables) => tables.filter((t) => t.folha).map((t) => ({ table: t.table, title: t.title, source: t.folha.source,
   fields: t.folha.fields.map((f) => ({ rm: f.rm, src: f.src, kind: f.kind, key: f.key, mode: f.mode, modes: modesFor(f) })) }));
 
-module.exports = { MODE_LABEL, modesFor, cleanRules, describeRules, normName, resolver, normExpr, build, javaDouble, txtType, txtLine, txtName, publicModel };
+module.exports = { MODE_LABEL, KINDS, KIND_LABEL, MAX_EXTRA, modesFor, cleanExtra, withExtra, rmSqlOf, cleanRules, describeRules, normName, resolver, normExpr, build, javaDouble, txtType, txtLine, txtName, publicModel };

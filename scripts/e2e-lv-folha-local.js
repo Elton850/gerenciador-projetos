@@ -13,6 +13,7 @@ const assert = require('node:assert/strict');
 const core = require('../src/db-core');
 const C = require('../src/tools/load-validator/catalog');
 const SQLM = require('../src/tools/load-validator/sql');
+const F = require('../src/tools/load-validator/folha');
 
 const DB = 'GP_LV_FOLHA_TESTE';
 const master = { server: 'localhost', auth: 'windows', database: 'master' };
@@ -49,19 +50,20 @@ function values(f, r, coligada, bump = false) {
       assert.ok(diff, `${t.table}: sem campo de valor comparado`);
       // RM: linhas 1 e 2 da coligada 1
       const file = path.join(tmp, `${t.table}.json`);
-      fs.writeFileSync(file, JSON.stringify({ columns: fields.map((f) => f.rm), rows: [1, 2].map((r) => fields.map((f) => values(f, r, 1).rm)) }));
+      // + EXTRAOBS: coluna fora do modelo (campo a mais nas regras); na carga "Obs extra", diferente só na linha 1
+      fs.writeFileSync(file, JSON.stringify({ columns: [...fields.map((f) => f.rm), 'EXTRAOBS'], rows: [1, 2].map((r) => [...fields.map((f) => values(f, r, 1).rm), `E${r}`]) }));
       const rep = await SQLM.replace(core, conn, '', { table: t.table, rowsFile: file, allowed: [t.table] }, ctx);
       assert.equal(rep.mode, 'bulk', t.table);
       // carga: layout do TXT + CODCOLIGADA (já é o 1º campo do modelo)
       const zRows = [[1, 1, false], [2, 1, true], [3, 1, false], [4, 3, false]]
-        .map(([r, col, bump]) => fields.map((f) => values(f, r, col, bump && f === diff).z));
-      await run(conn, `CREATE TABLE dbo.${q(t.folha.source)} (${fields.map((f) => `${q(f.src)} NVARCHAR(200) NULL`).join(', ')});
+        .map(([r, col, bump]) => [...fields.map((f) => values(f, r, col, bump && f === diff).z), r === 1 ? 'Z1' : `E${r}`]);
+      await run(conn, `CREATE TABLE dbo.${q(t.folha.source)} (${fields.map((f) => `${q(f.src)} NVARCHAR(200) NULL`).join(', ')}, [Obs extra] NVARCHAR(200) NULL);
         INSERT dbo.${q(t.folha.source)} VALUES ${zRows.map((row) => `(${row.map(lit).join(', ')})`).join(', ')}`);
     }
-    const items = (dir, extra = {}) => sys.tables.map((t) => ({ label: t.table, source: t.folha.source, folha: t.folha, rules: { tables: {} }, dir, ...extra }));
-    const val = async (name, opts, extra) => {
+    const items = (dir, extra = {}, rules = { tables: {} }) => sys.tables.map((t) => ({ label: t.table, source: t.folha.source, folha: t.folha, rules, dir, ...extra }));
+    const val = async (name, opts, extra, rules) => {
       const dir = path.join(tmp, name); fs.mkdirSync(dir);
-      const out = await SQLM.validate(core, conn, '', { items: items(dir, extra), ...opts }, { progress: () => {} });
+      const out = await SQLM.validate(core, conn, '', { items: items(dir, extra, rules), ...opts }, { progress: () => {} });
       for (const v of out) assert.equal(v.error, undefined, `${v.label}: ${v.error}`);
       return out;
     };
@@ -87,7 +89,14 @@ function values(f, r, coligada, bump = false) {
     }
     // RM sem linhas na coligada 3: toda a carga dela é FALTA, sem comparar com a cópia da base
     for (const v of await val('vazio', { coligadas: [3] }, { rmEmpty: true })) assert.deepEqual([v.carga, v.falta, v.diverge, v.rmEmpty], [1, 1, 0, true], v.label);
-    console.log(`e2e Validação de Carga (Folha): OK — ${sys.tables.length} tabelas: FALTA × DIVERGE, TXT por coligada e RM vazio`);
+    // campo a mais nas regras (EXTRAOBS × "Obs extra", texto): a linha 1 passa a divergir também; a FALTA não muda
+    const extraRules = F.cleanRules({ tables: Object.fromEntries(sys.tables.map((t) => [t.table, { extra: [{ rm: 'EXTRAOBS', src: 'Obs extra', kind: 'text' }] }])) }, sys.tables);
+    for (const v of await val('extra', { coligadas: [1] }, {}, extraRules)) {
+      assert.deepEqual([v.carga, v.falta, v.diverge], [3, 1, 2], v.label);
+      const div = fs.readFileSync(v.files.diverge, 'utf8').trim().split('\r\n');
+      assert.equal(div.filter((l) => /;EXTRAOBS;/.test(l)).length, 1, `${v.label}: só a linha 1 diverge no campo a mais\n${div.join('\n')}`);
+    }
+    console.log(`e2e Validação de Carga (Folha): OK — ${sys.tables.length} tabelas: FALTA × DIVERGE, TXT por coligada, RM vazio e campo a mais`);
   } finally {
     await run(master, `ALTER DATABASE [${DB}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${DB}]`).catch(() => {});
     fs.rmSync(tmp, { recursive: true, force: true });

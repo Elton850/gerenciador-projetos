@@ -218,6 +218,11 @@ async function columnsOf(req, table) {
   const r = await req().input('t', `[dbo].${q(table)}`).query("SELECT c.name, t.name AS type FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID(@t, 'U') ORDER BY c.column_id");
   return r.recordset.map((x) => ({ name: x.name, type: x.type }));
 }
+// Colunas (nome e tipo) de tabelas da base, SOMENTE LEITURA: tela da Folha (campos a mais, SQL da comparação). Tabela ausente = [].
+async function columns(core, conn, password, { tables }) {
+  const list = [...new Set((Array.isArray(tables) ? tables : []).map((t) => checkName(t, 'tabela')))].slice(0, 10);
+  return readTx(core, conn, password, async (req) => { const out = {}; for (const t of list) out[t] = await columnsOf(req, t); return out; });
+}
 // Lê uma consulta em streaming, linha a linha (arrays), respeitando a velocidade do disco (pausa a leitura até os arquivos drenarem).
 function streamRows(req, sql, onRow, sinks, onColumns = null) {
   return new Promise((resolve, reject) => {
@@ -315,4 +320,4 @@ async function keys(core, conn, password, { table, columns }) {
   });
 }
 
-module.exports = { precheck, dump, replace, validate, keys, assertGenerated, csvCell, validateFolha, columnsOf };
+module.exports = { precheck, dump, replace, validate, keys, assertGenerated, csvCell, validateFolha, columnsOf, columns };

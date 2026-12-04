@@ -17,6 +17,7 @@ const OPS = {
   'lv-replace': (core, a, ctx) => require('./load-validator/sql').replace(core, a.conn, a.password, a.input, ctx),
   'lv-validate': (core, a, ctx) => require('./load-validator/sql').validate(core, a.conn, a.password, a.input, ctx),
   'lv-keys': (core, a) => require('./load-validator/sql').keys(core, a.conn, a.password, a.input),
+  'lv-columns': (core, a) => require('./load-validator/sql').columns(core, a.conn, a.password, a.input),
 };
 
 async function run(name, core, args, ctx) {

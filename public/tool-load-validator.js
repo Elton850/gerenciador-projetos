@@ -84,7 +84,23 @@
   // ---- Folha: regras de comparação por base de migração (recolhido; abre só quando precisa ajustar) ----
   // A tela só escolhe entre as opções do modelo (modo por campo, tolerância, linhas a ignorar); o servidor valida e monta o SQL.
   const MODE_TXT = { exato: 'Exato', tolerancia: 'Tolerância', zeros: 'Sem zeros à esquerda', ignorar: 'Não comparar' };
-  function folhaRulesUi(sys, dbOf) {
+  // Modos por tipo (mesma regra de folha.modesFor; o servidor valida de novo) — usados nos campos a mais, que só existem na regra.
+  const MODES_OF = { num: ['exato', 'tolerancia', 'ignorar'], text: ['exato', 'zeros', 'ignorar'], int: ['exato', 'ignorar'], date: ['exato', 'ignorar'] };
+  const KIND_TXT = { text: 'texto', num: 'número', int: 'inteiro', date: 'data' };
+  // SQL que rege a comparação de uma tabela (com as regras da tela, mesmo não salvas): só monta e mostra; nada executa.
+  async function showFolhaSql(table, ctx, work) {
+    const r = await api('POST', `${BASE}/folha/sql`, { ...ctx, table, rules: { tables: work } });
+    const pre = h('pre', { class: 'code lv-sqlview' }, r.text);
+    const info = [...(r.warnings || []).map((w) => h('li', { class: 'lv-warn-n' }, w)), ...(r.notes || []).map((n) => h('li', { class: 'muted' }, n))];
+    const copy = h('button', { class: 'btn primary', type: 'button', onclick: () => navigator.clipboard.writeText(r.text).then(() => toast(`SQL de ${table} copiado: cole no SSMS.`, 'ok'), fail) }, 'Copiar SQL');
+    const m = openModal({ title: `SQL da comparação — ${table}`, wide: true,
+      body: h('div', null,
+        h('p', { class: 'muted small' }, `Chave ${r.keyCols.join(' + ')} · compara ${r.compared.length ? r.compared.join(', ') : '(só a chave)'}${r.coligadas ? ` · coligada(s) ${r.coligadas.join(', ')}` : ' · todas as coligadas da carga'}. Gerado pelo modelo + regras desta base; é o que a validação roda (só leitura).`),
+        info.length ? h('ul', { class: 'small' }, info) : null, pre),
+      footer: h('div', { class: 'inline' }, copy, h('button', { class: 'btn ghost', type: 'button', onclick: () => m.close() }, 'Fechar')) });
+  }
+
+  function folhaRulesUi(sys, dbOf, ctxOf = () => ({})) {
     const count = h('span', { class: 'lv-count' });
     const host = h('div', { class: 'lv-rules-body' });
     let rules = { tables: {} }; let loadedFor = null;
@@ -101,11 +117,20 @@
       const list = sys.model.map((t) => {
         const tr = work[t.table] || (work[t.table] = {});
         const keys = t.fields.filter((f) => f.key);
+        const extra = tr.extra || (tr.extra = []);
+        const allFields = () => [...t.fields, ...extra.map((e) => ({ rm: e.rm, src: e.src, kind: e.kind, key: false, mode: 'exato', modes: MODES_OF[e.kind] || ['exato'], extra: true }))];
+        const removeExtra = (f) => {
+          extra.splice(extra.findIndex((e) => e.rm === f.rm), 1);
+          if (tr.fields) delete tr.fields[f.rm];
+          if (tr.exclude) tr.exclude = tr.exclude.filter((e) => e.field !== f.rm);
+          drawFields(); drawEx();
+        };
         const fieldCtl = (f) => {
           const cur = (tr.fields && tr.fields[f.rm]) || { mode: f.mode };
-          const sel = h('select', { title: `RM ${f.rm} × carga “${f.src}”${f.key ? ' (chave)' : ''}` }, f.modes.map((m) => h('option', { value: m, selected: m === cur.mode }, MODE_TXT[m])));
+          const sel = h('select', { title: `RM ${f.rm} × carga “${f.src}”${f.key ? ' (chave)' : ''}${f.extra ? ` · campo a mais (${KIND_TXT[f.kind]})` : ''}` }, f.modes.map((m) => h('option', { value: m, selected: m === cur.mode }, MODE_TXT[m])));
           const tol = h('input', { type: 'text', class: 'lv-tol', value: cur.tol !== undefined ? String(cur.tol).replace('.', ',') : '0,01', title: 'Diferença aceita entre carga e RM (ex.: 0,01)' });
-          const wrap = h('label', { class: 'lv-field' }, h('span', { class: 'mono' }, f.rm), sel, tol);
+          const wrap = h('label', { class: `lv-field${f.extra ? ' extra' : ''}` }, h('span', { class: 'mono', title: f.extra ? `Campo a mais: RM ${f.rm} × carga “${f.src}”` : null }, f.extra ? `+${f.rm}` : f.rm), sel, tol,
+            f.extra ? h('button', { class: 'lv-x', type: 'button', title: `Tirar ${f.rm} da comparação`, onclick: (e) => { e.preventDefault(); removeExtra(f); } }, '×') : null);
           const sync = () => {
             tr.fields = tr.fields || {};
             if (sel.value === f.mode) delete tr.fields[f.rm]; else tr.fields[f.rm] = sel.value === 'tolerancia' ? { mode: 'tolerancia', tol: tol.value } : { mode: sel.value };
@@ -121,18 +146,50 @@
         const drawEx = () => {
           const ex = tr.exclude || (tr.exclude = []);
           exHost.replaceChildren(...ex.map((e, i) => {
-            const fsel = h('select', null, t.fields.map((f) => h('option', { value: f.rm, selected: f.rm === e.field }, f.rm)));
+            const fsel = h('select', null, allFields().map((f) => h('option', { value: f.rm, selected: f.rm === e.field }, f.rm)));
             const vals = h('input', { type: 'text', value: Array.isArray(e.values) ? e.values.join(', ') : (e.values || ''), placeholder: 'valores separados por vírgula' });
             fsel.onchange = () => { e.field = fsel.value; }; vals.oninput = () => { e.values = vals.value; };
             return h('div', { class: 'lv-excl-row' }, h('span', { class: 'small muted' }, 'Ignorar linhas da carga com'), fsel, h('span', { class: 'small muted' }, 'em'), vals,
               h('button', { class: 'lv-link', type: 'button', onclick: () => { ex.splice(i, 1); drawEx(); } }, 'remover'));
           }), ex.length < 5 ? h('button', { class: 'lv-link', type: 'button', onclick: () => { ex.push({ field: (t.fields.find((f) => !f.key) || t.fields[1]).rm, values: '' }); drawEx(); } }, '+ ignorar linhas…') : null);
         };
-        drawEx();
-        const vals = t.fields.filter((f) => !f.key || f.modes.length > 1);
+        const fieldsHost = h('div', { class: 'lv-fields' });
+        const drawFields = () => fieldsHost.replaceChildren(...allFields().filter((f) => !f.key || f.modes.length > 1).map(fieldCtl));
+        // + campo: colunas da carga que o modelo não usa (lidas da base, só leitura), com sugestão de coluna do RM e tipo.
+        const addHost = h('div', { class: 'lv-add' });
+        const openAdd = () => busy(addBtn, async () => {
+          const ctx = ctxOf();
+          if (!ctx.connectionId) throw new Error('Escolha a conexão da base de migração (passo 1).');
+          const r = await api('POST', `${BASE}/folha/columns`, { ...ctx, database: dbOf(), table: t.table });
+          const taken = new Set(extra.map((e) => e.src.toLowerCase()));
+          const free = r.zCols.filter((c) => !c.used && !taken.has(c.name.toLowerCase()));
+          if (!free.length) { addHost.replaceChildren(h('span', { class: 'muted small' }, `Todas as colunas de ${r.source} já são comparadas.`)); return; }
+          const zSel = h('select', null, h('option', { value: '' }, `coluna da carga (${free.length})…`), free.map((c, i) => h('option', { value: String(i) }, `${c.name} · ${c.type}`)));
+          const rmIn = h('input', { type: 'text', class: 'mono lv-rmcol', placeholder: 'coluna no RM', maxlength: 64, list: `lv-rmcols-${t.table}` });
+          const dl = h('datalist', { id: `lv-rmcols-${t.table}` }, (r.rmCols || []).filter((c) => !c.used).map((c) => h('option', { value: c.name.toUpperCase() })));
+          const kSel = h('select', null, Object.entries(KIND_TXT).map(([k, v]) => h('option', { value: k }, v)));
+          zSel.onchange = () => { const c = free[Number(zSel.value)]; if (!c) return; if (c.suggest.rm) rmIn.value = c.suggest.rm; kSel.value = c.suggest.kind; rmIn.focus(); };
+          const ok = h('button', { class: 'btn sm', type: 'button', onclick: () => {
+            const c = free[Number(zSel.value)]; const rm = rmIn.value.trim().toUpperCase();
+            if (!c) return toast('Escolha a coluna da carga.', 'error');
+            if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(rm)) return toast('Coluna do RM: letras, números e _ (começa com letra).', 'error');
+            if (allFields().some((f) => f.rm === rm)) return toast(`${rm} já é comparado nesta tabela.`, 'error');
+            extra.push({ rm, src: c.name, kind: kSel.value }); addHost.replaceChildren(); drawFields(); drawEx();
+          } }, 'Adicionar');
+          addHost.replaceChildren(h('div', { class: 'lv-excl-row' }, h('span', { class: 'small muted' }, 'Comparar'), zSel, h('span', { class: 'small muted' }, 'com o RM'), rmIn, dl, kSel, ok,
+            h('button', { class: 'lv-link', type: 'button', onclick: () => addHost.replaceChildren() }, 'cancelar')),
+          h('p', { class: 'muted small' }, r.rmCopy ? 'Entra na próxima extração (Conferir → Executar); até lá a validação avisa que a cópia do RM não tem a coluna.' : 'A cópia do RM ainda não existe nesta base: o campo entra na primeira extração.'));
+        }, '…');
+        const addBtn = h('button', { class: 'lv-link', type: 'button', title: 'Comparar mais uma coluna da carga com uma coluna do RM (campo de valor)', onclick: () => openAdd() }, '+ campo…');
+        const sqlBtn = h('button', { class: 'lv-link', type: 'button', title: 'Mostra o SQL desta comparação (consulta no RM, FALTA e DIVERGE) com as regras da tela', onclick: (e) => busy(e.currentTarget, () => {
+          const ctx = ctxOf();
+          if (!ctx.connectionId) throw new Error('Escolha a conexão da base de migração (passo 1).');
+          return showFolhaSql(t.table, { ...ctx, database: dbOf() }, work);
+        }, '…') }, 'Ver SQL');
+        drawFields(); drawEx();
         return h('div', { class: 'lv-rule' },
-          h('div', { class: 'lv-rule-head' }, h('span', { class: 'mono lv-strong' }, t.table), h('span', { class: 'muted small' }, `${t.title} · chave ${keys.map((f) => f.rm).join(' + ')}`)),
-          h('div', { class: 'lv-fields' }, vals.map(fieldCtl)), exHost);
+          h('div', { class: 'lv-rule-head' }, h('span', { class: 'mono lv-strong' }, t.table), h('span', { class: 'muted small' }, `${t.title} · chave ${keys.map((f) => f.rm).join(' + ')}`), h('span', { class: 'lv-rule-tools' }, extra.length < 15 ? addBtn : null, sqlBtn)),
+          fieldsHost, addHost, exHost);
       });
       const save = h('button', { class: 'btn primary sm', type: 'button' }, 'Salvar regras');
       save.onclick = () => busy(save, async () => { const r = await api('PUT', `${BASE}/folha/rules`, { database: dbOf(), rules: { tables: work } }); rules = r.rules; setCount(); draw(); toast('Regras salvas para esta base.', 'ok'); });
@@ -218,7 +275,7 @@
 
     // coligadas conferidas na hora (o servidor valida de novo): chips com as que vão entrar, ou o erro
     const colInfo = h('div', { class: 'lv-colinfo' });
-    const rulesUi = sys.model ? folhaRulesUi(sys, () => dbIn.value.trim()) : null;
+    const rulesUi = sys.model ? folhaRulesUi(sys, () => dbIn.value.trim(), () => ({ connectionId: connSel.value, coligadas: colIn.value })) : null;
     if (rulesUi) dbIn.addEventListener('change', () => rulesUi.reload());
     colIn.addEventListener('input', () => refresh());
     dbIn.addEventListener('input', () => refresh());

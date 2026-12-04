@@ -225,6 +225,12 @@ db.runWorker = async (op, args, opts = {}) => {
       sql: i.rmEmpty ? C.allRowsSql(i.source, args.input.coligadas) : args.input.coligadas ? C.scopeValidation(i.sql, i.source, args.input.coligadas) : i.sql,
       byColigada: args.input.coligadas ? args.input.coligadas.map((c) => ({ coligada: c, carga: c === args.input.coligadas[0] ? 3 : 0, missing: i.rmEmpty && c === args.input.coligadas[0] ? 3 : 0 })) : null }));
   if (op === 'tool:lv-keys') return { rows: [{ CODFILIAL: 3, CODPERLET: '2030', CODTURMA: 'T1', CODCOLIGADA: 7 }] };
+  // colunas (só leitura): carga = layout do modelo + colunas que o modelo não usa; cópia do RM = colunas do modelo (sem os campos a mais)
+  if (op === 'tool:lv-columns') return Object.fromEntries(args.input.tables.map((t) => {
+    const d = C.systemOf('folha').tables.find((x) => x.table === t || x.folha.source === t);
+    if (!d) return [t, []];
+    return [t, t === d.table ? (sim.noRmCopy ? [] : rmColsOf(d.folha)) : zColsOf(d.folha, [{ name: 'Observação da mudança', type: 'varchar' }, { name: 'NROPENSAO', type: 'int' }])];
+  }));
   throw new Error(`op inesperada ${op}`);
 };
 db.assertReachable = async () => {};
@@ -514,6 +520,44 @@ test('Folha: regras por base — modos por campo, tolerância, zeros à esquerda
   assert.deepEqual(F.describeRules(folhaDef('PFFINANC'), r), ['CODEVENTO: ignorar zeros à esquerda', 'VALOR: tolerância 0,01', 'ignora CODEVENTO em 0005, 0041']);
 });
 
+test('Folha: campos a mais por base — validados, na consulta do RM (neutra) e na comparação; ausentes viram aviso; nunca chave', () => {
+  const tabs = C.systemOf('folha').tables;
+  const fin = folhaDef('PFFINANC');
+  const r = F.cleanRules({ tables: { PFFINANC: { extra: [{ rm: 'hora', src: 'Hora', kind: 'text' }, { rm: 'CODORIGEM', src: 'Origem do Movimento', kind: 'int' }, { rm: '', src: '' }],
+    fields: { HORA: { mode: 'zeros' } }, exclude: [{ field: 'CODORIGEM', values: '9' }] } } }, tabs);
+  assert.deepEqual(r.tables.PFFINANC.extra, [{ rm: 'HORA', src: 'Hora', kind: 'text' }, { rm: 'CODORIGEM', src: 'Origem do Movimento', kind: 'int' }], 'caixa alta; linha vazia ignorada');
+  assert.deepEqual(r.tables.PFFINANC.fields, { HORA: { mode: 'zeros' } });
+  assert.deepEqual(F.describeRules(fin, r).slice(0, 2), ['+ HORA × carga “Hora” (texto)', '+ CODORIGEM × carga “Origem do Movimento” (inteiro)']);
+  // consulta do RM: o modelo sozinho continua igual; com os campos a mais, só acrescenta colunas (SQL comum, passa na trava)
+  for (const t of tabs) assert.equal(F.rmSqlOf(t.table, t.folha.fields), t.rmSql, t.table);
+  const sql = C.renderRm({ table: 'PFFINANC', rmSql: F.rmSqlOf('PFFINANC', F.withExtra(fin, r).fields) }, { coligada: 3 });
+  assert.match(sql, /  VALORORIGINAL,\n  HORA,\n  CODORIGEM\nFROM PFFINANC\nWHERE CODCOLIGADA = 3$/);
+  assert.equal(F.withExtra(fin, { tables: {} }), fin, 'sem regra = o próprio modelo');
+  // comparação: entra como valor; FALTA × DIVERGE pela mesma chave
+  const z = zColsOf(fin, [{ name: 'Hora', type: 'varchar' }, { name: 'Origem do Movimento', type: 'int' }]);
+  const b = F.build(fin, { zCols: z, rmCols: [...rmColsOf(fin), { name: 'HORA', type: 'nvarchar' }, { name: 'CODORIGEM', type: 'nvarchar' }], coligadas: [1], rules: r });
+  assert.deepEqual(b.keyCols, ['CODCOLIGADA', 'CHAPA', 'ANOCOMP', 'MESCOMP', 'NROPERIODO', 'CODEVENTO'], 'campo a mais nunca é chave');
+  assert.ok(b.compared.includes('HORA (ignorar zeros à esquerda)') && b.compared.includes('CODORIGEM'), b.compared.join(', '));
+  assert.match(b.sql.diverge, /AS \[RM HORA\][\s\S]*AS \[RM CODORIGEM\]/);
+  assert.match(b.sql.falta, /\[Origem do Movimento\][\s\S]*NOT IN \(N'9'\)/, 'exclusão pelo campo a mais');
+  for (const s of Object.values(b.sql).filter(Boolean)) assert.ok(checkReadOnly(s).ok);
+  // cópia do RM antiga (sem a coluna) e carga sem a coluna: aviso, sem erro
+  const old = F.build(fin, { zCols: z, rmCols: rmColsOf(fin), coligadas: [1], rules: r });
+  assert.ok(old.warnings.some((w) => /a cópia do RM não tem HORA: campo não comparado — extraia a tabela do RM de novo/.test(w)), old.warnings.join(' | '));
+  const noZ = F.build(fin, { zCols: zColsOf(fin), rmCols: rmColsOf(fin), coligadas: [1], rules: r });
+  assert.ok(noZ.warnings.some((w) => /coluna “Hora” não existe na carga/.test(w)), noZ.warnings.join(' | '));
+  // entrada inválida: nome do RM fora do padrão (nunca SQL), carga com colchete, tipo, repetido, já do modelo, limite
+  const bad = (extra) => () => F.cleanRules({ tables: { PFFINANC: { extra } } }, tabs);
+  assert.throws(bad([{ rm: 'HORA FROM X--', src: 'Hora', kind: 'text' }]), /coluna do RM “HORA FROM X--” inválida/);
+  assert.throws(bad([{ rm: '1HORA', src: 'Hora', kind: 'text' }]), /inválida/);
+  assert.throws(bad([{ rm: 'HORA', src: 'x]; DROP TABLE y', kind: 'text' }]), /informe a coluna da carga/);
+  assert.throws(bad([{ rm: 'HORA', src: 'Hora', kind: 'xml' }]), /escolha o tipo/);
+  assert.throws(bad([{ rm: 'VALOR', src: 'Valor', kind: 'num' }]), /VALOR já faz parte do modelo/);
+  assert.throws(bad([{ rm: 'HORA', src: 'Hora', kind: 'text' }, { rm: 'HORA', src: 'Hora 2', kind: 'text' }]), /repetido/);
+  assert.throws(bad(Array.from({ length: 16 }, (_, i) => ({ rm: `C${i}`, src: `c${i}`, kind: 'text' }))), /no máximo 15 campos a mais/);
+  assert.throws(() => F.cleanRules({ tables: { PFFINANC: { extra: [{ rm: 'HORA', src: 'Hora', kind: 'text' }], fields: { HORA: { mode: 'tolerancia', tol: 1 } } } } }, tabs), /não se aplica/, 'modos pelo tipo do campo a mais');
+});
+
 test('Folha: TXT no layout do Hop — Double do Java, aspas só quando precisa, CRLF, nome por coligada', () => {
   assert.deepEqual(['0', 1, 3304.8, 0.0005, 12345678.9, -2, 1e-7].map(F.javaDouble), ['0.0', '1.0', '3304.8', '5.0E-4', '1.23456789E7', '-2.0', '1.0E-7']);
   assert.deepEqual(F.txtLine([' 0001 ', 12, 3304.8, null, 'a;b', 'o "x" y'], ['text', 'int', 'double', 'text', 'text', 'text']), { line: '0001;12;3304.8;;"a;b";"o ""x"" y"\r\n', enclosed: 2 });
@@ -549,6 +593,54 @@ test('API Folha: conferir → executar no sistema P, uma consulta por vez, PFFIN
   assert.ok(val.items.every((i) => i.folha && i.dir === job.result.dir && !i.sql), 'a Folha vai ao worker como modelo (sem SQL pronto)');
   const comp = await api('POST', `${B}/complement`, { system: 'folha', connectionId: conn.id, database: 'BASE_TESTE', coligada: 7, txtDir: out, outDir: out });
   assert.equal(comp.json.code, 'LV_NO_COMPLEMENT');
+});
+
+test('API Folha: campos a mais — colunas detectadas (só leitura), SQL visível sem salvar, e o campo salvo entra na consulta do RM ao Conferir', async (t) => {
+  fake.consultas.clear(); fake.ops.length = 0; fake.sentences.length = 0; sim.calls.length = 0;
+  t.after(async () => { sim.noRmCopy = false; await api('PUT', `${B}/folha/rules`, { database: 'BASE_TESTE', rules: { tables: {} } }); });
+  const conn = store.data.connections[0];
+  const rmId = store.data.tools.loadValidator.rm[0].id;
+  // colunas: as que o modelo não usa aparecem livres, com sugestão de coluna do RM e tipo
+  const cols = await api('POST', `${B}/folha/columns`, { connectionId: conn.id, database: 'BASE_TESTE', table: 'PFHSTNDP' });
+  assert.equal(cols.status, 200, JSON.stringify(cols.json));
+  assert.equal(cols.json.rmCopy, true);
+  const free = Object.fromEntries(cols.json.zCols.filter((c) => !c.used).map((c) => [c.name, c.suggest]));
+  assert.deepEqual(free.NROPENSAO, { rm: 'NROPENSAO', kind: 'int' });
+  assert.equal(free['Observação da mudança'].kind, 'text');
+  assert.ok(cols.json.zCols.some((c) => c.used && c.name === 'Número de dep. que incidem no IRRF'), 'campos do modelo marcados como usados');
+  assert.equal(sim.calls.find((c) => c.op === 'tool:lv-columns').input.tables.join(), 'ZMIGRA_PFHSTNDEP,PFHSTNDP');
+  assert.equal((await api('POST', `${B}/folha/columns`, { connectionId: conn.id, database: 'BASE_TESTE', table: 'PFXYZ; DROP' })).status, 400);
+  // SQL com regras da tela (não salvas): o campo a mais aparece na consulta do RM e no DIVERGE; tudo passa na trava de SELECT
+  const extra = [{ rm: 'NROPENSAO', src: 'NROPENSAO', kind: 'int' }];
+  const sq = await api('POST', `${B}/folha/sql`, { connectionId: conn.id, database: 'BASE_TESTE', table: 'PFHSTNDP', coligadas: '7', rules: { tables: { PFHSTNDP: { extra } } } });
+  assert.equal(sq.status, 200, JSON.stringify(sq.json));
+  assert.match(sq.json.text, /-- 1\. Consulta no RM[^\n]*\n[\s\S]*NROPENSAO[\s\S]*-- 2\. FALTA[\s\S]*-- 3\. DIVERGE/);
+  assert.match(sq.json.sql.rm, /NROPENSAO[\s\S]*FROM PFHSTNDP\s+WHERE CODCOLIGADA = 7/);
+  assert.match(sq.json.sql.diverge, /NROPENSAO/);
+  assert.ok(sq.json.rules.some((r) => /\+ NROPENSAO/.test(r)), sq.json.rules.join(' | '));
+  for (const s of [sq.json.sql.falta, sq.json.sql.diverge, sq.json.sql.carga]) if (s) assert.ok(checkReadOnly(s).ok, s);
+  assert.equal(sq.json.keyCols.includes('NROPENSAO'), false, 'campo a mais nunca é chave');
+  assert.equal(store.data.tools.loadValidator.folhaRules?.base_teste, undefined, 'ver o SQL não salva nada');
+  // sem cópia do RM: colunas supostas como texto e o aviso no cabeçalho
+  sim.noRmCopy = true;
+  const sq2 = await api('POST', `${B}/folha/sql`, { connectionId: conn.id, database: 'BASE_TESTE', table: 'PFHSTNDP' });
+  assert.equal(sq2.status, 200, JSON.stringify(sq2.json));
+  assert.match(sq2.json.text, /cópia do RM ainda não existe/);
+  assert.match(sq2.json.text, /coligada de exemplo: 1/);
+  sim.noRmCopy = false;
+  // entrada inválida: coluna do RM com SQL, tabela desconhecida
+  assert.equal((await api('POST', `${B}/folha/sql`, { connectionId: conn.id, database: 'BASE_TESTE', table: 'PFHSTNDP', rules: { tables: { PFHSTNDP: { extra: [{ rm: 'X); DROP TABLE Y--', src: 'NROPENSAO', kind: 'int' }] } } } })).status, 400);
+  assert.equal((await api('POST', `${B}/folha/sql`, { connectionId: conn.id, database: 'BASE_TESTE', table: 'NADA' })).status, 400);
+  // salvo nas regras da base → a consulta do RM ao Conferir traz a coluna a mais
+  const put = await api('PUT', `${B}/folha/rules`, { database: 'BASE_TESTE', rules: { tables: { PFHSTNDP: { extra } } } });
+  assert.equal(put.status, 200, JSON.stringify(put.json));
+  assert.deepEqual(put.json.rules.tables.PFHSTNDP.extra, extra);
+  fake.rows['ZMV.PFHSTNDP'] = [{ CODCOLIGADA: 7, CHAPA: '0001', DTMUDANCA: '2024-01-01 00:00:00', NRODEPENDIRRF: 1, NRODEPENDSALFAM: 0, NROPENSAO: 2 }];
+  const out = fs.mkdtempSync(path.join(tmp, 'saida-'));
+  const plan = await conferir({ system: 'folha', rmId, connectionId: conn.id, database: 'BASE_TESTE', coligada: 7, periods: '', tables: ['PFHSTNDP'], outDir: out });
+  assert.deepEqual(plan.tables.map((x) => [x.table, x.rmRows]), [['PFHSTNDP', 1]]);
+  assert.ok(fake.sentences.some((s) => /NROPENSAO[\s\S]*FROM PFHSTNDP/.test(s)), fake.sentences.join('\n---\n'));
+  assert.equal(fake.consultas.size, 0, 'nada sobrou no RM');
 });
 
 test('RM: teste de conexão no sistema da Folha (P) só procura ZMV.TESTE e chama a API, sem criar nada', async () => {

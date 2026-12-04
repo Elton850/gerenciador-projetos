@@ -12,8 +12,10 @@
 // colunaCarga: nome do layout do TXT (a ZMIGRA tem as mesmas colunas + CODCOLIGADA, acrescentada depois). A resolução na base é
 // tolerante a acento/caixa/espaços (ex.: "Fêrias" × "Férias").
 // txtOrder: ORDER BY dos pipelines do Hop (MIGRACAO\PIPELINES\ENTREGAVEIS), conferido com os TXT entregues. num: ordena como número.
-// rmSql: só as colunas do RM dos campos (a extração traz exatamente o que a comparação usa) e o filtro da coligada.
+// rmSql: só as colunas do RM dos campos (a extração traz exatamente o que a comparação usa) e o filtro da coligada. Campos a mais
+// da base (regras) entram na consulta na hora de Conferir (api.js, folha.withExtra + folha.rmSqlOf).
 'use strict';
+const { rmSqlOf } = require('./folha');
 
 const K = { key: true };
 const CHAVE = [['CODCOLIGADA', 'CODCOLIGADA', 'int', K], ['CHAPA', 'CHAPA', 'text', K]];
@@ -75,7 +77,7 @@ function fieldOf([rm, src, kind, opt = {}]) {
 
 const TABLES = MODEL.map((m) => {
   const fields = m.fields.map(fieldOf);
-  const rmSql = `SELECT\n${fields.map((f) => `  ${f.rm}`).join(',\n')}\nFROM ${m.table}\nWHERE CODCOLIGADA = {{CODCOLIGADA}}`;
+  const rmSql = rmSqlOf(m.table, fields);
   return { table: m.table, title: m.title, rmSql, validations: [{ label: m.table, source: m.source, folha: true }], folha: { table: m.table, source: m.source, fields, txtOrder: m.txtOrder } };
 });
 

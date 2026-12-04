@@ -103,6 +103,64 @@ function mount(app, deps, base) {
     audit.log({ action: 'lv-regras-folha', by: whoAmI(), database: key, tabelas: Object.keys(rules.tables).join(', ') || 'padrão do modelo' });
     res.json({ database: key, rules: folhaRulesOf(key) });
   });
+  // Consulta do RM com os campos a mais da base (Folha); demais sistemas: a do modelo.
+  const rmDefOf = (d, database, rules = null) => (d.folha ? { ...d, rmSql: F.rmSqlOf(d.table, F.withExtra(d.folha, rules || folhaRulesOf(database)).fields) } : d);
+  const folhaDefOf = (table) => {
+    const d = C.systemOf('folha').tables.find((t) => t.table === str(table, 64));
+    if (!d) throw httpError(400, 'Tabela da Folha desconhecida.');
+    return d;
+  };
+  const rulesFromBody = (b) => {
+    if (b.rules === undefined || b.rules === null) return folhaRulesOf(b.database);
+    try { return F.cleanRules(b.rules, C.systemOf('folha').tables); } catch (e) { throw httpError(400, e.message, { code: e.code || 'LV_RULES_INVALID' }); }
+  };
+  // Colunas da carga e da cópia do RM na base (SOMENTE LEITURA), com sugestão de coluna do RM e tipo para os campos a mais.
+  const KIND_BY_TYPE = { int: 'int', bigint: 'int', smallint: 'int', tinyint: 'int', decimal: 'num', numeric: 'num', float: 'num', real: 'num', money: 'num', date: 'date', datetime: 'date', datetime2: 'date', smalldatetime: 'date' };
+  const guessKind = (c) => KIND_BY_TYPE[String(c.type).toLowerCase()] || (/^(data|dt)\b|\bdata\b|ddmmaaaa/.test(F.normName(c.name)) ? 'date' : 'text');
+  app.post(`${base}/folha/columns`, async (req, res) => {
+    const b = req.body || {};
+    const d = folhaDefOf(b.table);
+    const { conn } = sqlTarget(b.connectionId, b.database);
+    let cols;
+    try { cols = await worker(conn, 'lv-columns', { tables: [d.folha.source, d.table] }); } catch (e) { throw httpError(400, db.friendly(e)); }
+    const zCols = cols[d.folha.source] || []; const rmCols = cols[d.table] || [];
+    const Zr = F.resolver(zCols); const Rr = F.resolver(rmCols);
+    const used = new Set(d.folha.fields.map((f) => (f.rm === 'CODCOLIGADA' ? Zr('CODCOLIGADA') : Zr(f.src))).filter(Boolean).map((c) => c.name));
+    const rmUsed = new Set(d.folha.fields.map((f) => f.rm));
+    res.json({
+      table: d.table, source: d.folha.source, rmCopy: rmCols.length > 0,
+      zCols: zCols.map((c) => {
+        const r = Rr(c.name);
+        const rm = r && !rmUsed.has(r.name.toUpperCase()) ? r.name.toUpperCase() : (/^[A-Z][A-Z0-9_]{0,63}$/.test(c.name) && !rmUsed.has(c.name) ? c.name : '');
+        return { name: c.name, type: c.type, used: used.has(c.name), suggest: { rm, kind: guessKind(c) } };
+      }),
+      rmCols: rmCols.map((c) => ({ name: c.name, type: c.type, used: rmUsed.has(c.name.toUpperCase()) })),
+    });
+  });
+  // SQL que rege a comparação de UMA tabela (consulta do RM + contagem + FALTA + DIVERGE), com as regras salvas ou as da tela
+  // (ainda não salvas). Só monta: lê as colunas (somente leitura) e nada executa.
+  app.post(`${base}/folha/sql`, async (req, res) => {
+    const b = req.body || {};
+    const d = folhaDefOf(b.table);
+    const rules = rulesFromBody(b);
+    const { conn, info } = sqlTarget(b.connectionId, b.database);
+    let coligadas = null;
+    if (String(b.coligadas ?? '').trim()) { try { coligadas = C.cleanParams({ coligadas: b.coligadas }).coligadas; } catch (e) { throw httpError(400, e.message); } }
+    let cols;
+    try { cols = await worker(conn, 'lv-columns', { tables: [d.folha.source, d.table] }); } catch (e) { throw httpError(400, db.friendly(e)); }
+    const zCols = cols[d.folha.source] || [];
+    const eff = F.withExtra(d.folha, rules);
+    const rmCopy = (cols[d.table] || []).length > 0;
+    const rmCols = rmCopy ? cols[d.table] : eff.fields.map((f) => ({ name: f.rm, type: 'nvarchar' })); // a ferramenta grava tudo como texto
+    const bl = F.build(d.folha, { zCols, rmCols, coligadas, rules });
+    if (bl.error) throw httpError(400, bl.error);
+    let rmSql;
+    try { rmSql = C.renderRm(rmDefOf(d, info.database, rules), { coligadas: coligadas && coligadas.length ? coligadas : [1] }); } catch (e) { throw httpError(400, e.message); }
+    const head = [`-- ${d.table} (${d.title}) · carga ${d.folha.source} · base ${info.database}`, `-- chave: ${bl.keyCols.join(' + ')}`,
+      `-- regras: ${F.describeRules(d.folha, rules).join('; ') || 'padrão do modelo'}`, ...(rmCopy ? [] : ['-- a cópia do RM ainda não existe nesta base: colunas supostas como texto (como a ferramenta grava)'])].join('\n');
+    res.json({ table: d.table, coligadas, rmCopy, keyCols: bl.keyCols, compared: bl.compared, warnings: bl.warnings, notes: bl.notes, rules: F.describeRules(d.folha, rules),
+      sql: { rm: rmSql, carga: bl.sql.carga, falta: bl.sql.falta, diverge: bl.sql.diverge }, text: [head, '', `-- 1. Consulta no RM (extração${coligadas ? '' : '; coligada de exemplo: 1'})`, rmSql, '', '-- 2. FALTA (chave não existe no RM → TXT complementar)', bl.sql.falta, '', '-- 3. DIVERGE (chave existe com outro valor → DIVERGE_*.csv)', bl.sql.diverge || '-- (sem campos de valor comparados)'].join('\n') });
+  });
 
   // ---------- Conexões da API do RM (senha DPAPI) ----------
   async function rmFromBody(b, existing) {
@@ -166,8 +224,8 @@ function mount(app, deps, base) {
     const { saved, conn, info } = sqlTarget(b.connectionId, b.database);
     const rmc = rmById(b.rmId);
     const outDir = outDirOf(b.outDir);
-    const sentences = defs.map((d) => { try { return C.renderRm(d, params); } catch (e) { throw httpError(400, `${d.table}: ${e.message}`); } });
-    const sources = [...new Set(defs.flatMap((d) => d.validations.map((v) => C.srcOf(v)).filter(Boolean)))];
+    const sentences = defs.map((d) => { try { return C.renderRm(rmDefOf(d, info.database), params); } catch (e) { throw httpError(400, `${d.table}: ${e.message}`); } });
+    const sources =[...new Set(defs.flatMap((d) => d.validations.map((v) => C.srcOf(v)).filter(Boolean)))];
     if (running()) throw httpError(409, 'Já existe um trabalho da Validação de Carga em andamento.', { code: 'LV_BUSY' });
     const rm = await rmOpen(rmc);
     const job = newJob('precheck', defs.length + 2);

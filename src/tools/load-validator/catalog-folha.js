@@ -1,163 +1,84 @@
-// GERADO por scripts/gera-catalogo-folha.js a partir de docs/fontes/"SQL FOLHA - VERIFICA DIFERENCA ENTRE RM E ORIGEM.txt".
-// Não editar à mão: rode o gerador. Adaptações: filtro da coligada (consulta do RM igual à da origem, roda em SQL Server ou
-// Oracle), datas tratadas na base (CAST(LEFT(col, 10) AS DATE)) e valor convertido aceitando vazio dos dois lados
-// (A = B OR (A IS NULL AND B IS NULL)) nas validações. Parâmetro: {{CODCOLIGADA}}.
-// TABLES: ordem do arquivo de origem. rmSql roda NO RM (consulta temporária, sistema P); validations rodam NA BASE DE MIGRAÇÃO (só
-// leitura) e devolvem as linhas da carga (ZMIGRA_*) que não estão na cópia do RM. COMPLEMENT: vazio (não há chaves de TXT da Folha).
+// Validação de Carga — modelo da FOLHA (sistema P do RM), ESTRUTURADO. Nasceu do "SQL FOLHA - VERIFICA DIFERENCA ENTRE RM E ORIGEM"
+// (docs/fontes, referência da área de migração) e virou dados: por tabela, a carga (ZMIGRA_*), os campos comparados (coluna do RM ×
+// coluna da carga, tipo, se é chave) e a ordem das linhas no TXT do Hop. O SQL de comparação é MONTADO por folha.js a partir deste
+// modelo + as regras da base (Validação de Carga → Folha → Regras de comparação), nunca vem da tela.
+//
+// Campo: [colunaRM, colunaCarga, tipo, opções]
+//   tipo: 'int' | 'text' | 'num' (valor com vírgula na carga) | 'date' (ddmmaaaa[ hh:mm:ss] na carga × data ISO no RM: compara o dia)
+//   opções.key: faz parte da chave do registro no RM (PK sem LOGID) → separa FALTA (chave não existe no RM) × DIVERGE (existe com
+//               outro valor). CODCOLIGADA e CHAPA são chave em todas.
+//   opções.mode: modo padrão do campo de valor ('exato' | 'ignorar'). 'ignorar' = disponível nas regras, desligado por padrão
+//               (o arquivo de origem não comparava).
+// colunaCarga: nome do layout do TXT (a ZMIGRA tem as mesmas colunas + CODCOLIGADA, acrescentada depois). A resolução na base é
+// tolerante a acento/caixa/espaços (ex.: "Fêrias" × "Férias").
+// txtOrder: ORDER BY dos pipelines do Hop (MIGRACAO\PIPELINES\ENTREGAVEIS), conferido com os TXT entregues. num: ordena como número.
+// rmSql: só as colunas do RM dos campos (a extração traz exatamente o que a comparação usa) e o filtro da coligada.
 'use strict';
 
-const TABLES = [
-  {
-    "table": "PFDEPEND",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  NOME,\n  NRODEPEND,\n  CPF,\n  DTNASCIMENTO\nFROM PFDEPEND\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [
-      {
-        "label": "PFDEPEND",
-        "sql": "SELECT ZMIGRA_PFDEPEND.*\nFROM ZMIGRA_PFDEPEND\nLEFT JOIN PFDEPEND\n   ON PFDEPEND.CODCOLIGADA = ZMIGRA_PFDEPEND.CODCOLIGADA\n  AND PFDEPEND.CHAPA  = ZMIGRA_PFDEPEND.CHAPA\n  AND PFDEPEND.NOME   = ZMIGRA_PFDEPEND.[Nome do Dependente]\nWHERE PFDEPEND.CHAPA IS NULL\nORDER BY 1, 2"
-      }
-    ],
-    "title": "DEPENDENTES"
-  },
-  {
-    "table": "PFUFERIAS",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  FIMPERAQUIS,\n  INICIOPERAQUIS,\n  PERIODOABERTO\nFROM PFUFERIAS\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [
-      {
-        "label": "PFUFERIAS",
-        "sql": "SELECT ZMIGRA_PFUFERIAS.*, PFUFERIAS.CHAPA\nFROM ZMIGRA_PFUFERIAS\nLEFT JOIN PFUFERIAS\n   ON PFUFERIAS.CODCOLIGADA = ZMIGRA_PFUFERIAS.CODCOLIGADA\n  AND PFUFERIAS.CHAPA = ZMIGRA_PFUFERIAS.CHAPA\n  AND FORMAT(CAST(LEFT(PFUFERIAS.INICIOPERAQUIS, 10) AS DATE), 'ddMMyyyy') = ZMIGRA_PFUFERIAS.[Data inicial do período aquisitivo]\n  AND FORMAT(CAST(LEFT(PFUFERIAS.FIMPERAQUIS, 10) AS DATE), 'ddMMyyyy') = ZMIGRA_PFUFERIAS.[Data final do período aquisitivo]\nWHERE PFUFERIAS.CHAPA IS NULL\nORDER BY 1,2"
-      }
-    ],
-    "title": "PERIODO AQUISISTIVO"
-  },
-  {
-    "table": "PFUFERIASPER",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  FIMPERAQUIS,\n  DATAPAGTO,\n  DATAINICIO,\n  DATAFIM,\n  DATAAVISO\nFROM PFUFERIASPER\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [
-      {
-        "label": "PFUFERIASPER",
-        "sql": "SELECT ZMIGRA_PFUFERIASPER.*\nFROM ZMIGRA_PFUFERIASPER\nLEFT JOIN PFUFERIASPER\n   ON PFUFERIASPER.CODCOLIGADA = ZMIGRA_PFUFERIASPER.CODCOLIGADA\n  AND PFUFERIASPER.CHAPA = ZMIGRA_PFUFERIASPER.CHAPA\n  AND FORMAT(CAST(LEFT(PFUFERIASPER.FIMPERAQUIS, 10) AS DATE), 'ddMMyyyy') = ZMIGRA_PFUFERIASPER.[Data final do período aquisitivo]\n  AND FORMAT(CAST(LEFT(PFUFERIASPER.DATAPAGTO, 10) AS DATE), 'ddMMyyyy') = ZMIGRA_PFUFERIASPER.[Data de pagamento das férias]\n  AND FORMAT(CAST(LEFT(PFUFERIASPER.DATAINICIO, 10) AS DATE), 'ddMMyyyy') = ZMIGRA_PFUFERIASPER.[Data de início das férias]\n  AND FORMAT(CAST(LEFT(PFUFERIASPER.DATAFIM, 10) AS DATE), 'ddMMyyyy') = ZMIGRA_PFUFERIASPER.[Data de fim das férias]\n  AND FORMAT(CAST(LEFT(PFUFERIASPER.DATAAVISO, 10) AS DATE), 'ddMMyyyy') = ZMIGRA_PFUFERIASPER.[Data de aviso das férias]\nWHERE PFUFERIASPER.CHAPA IS NULL\nORDER BY 1,2"
-      }
-    ],
-    "title": "PERIODO DE GOZO"
-  },
-  {
-    "table": "PFUFERIASRECIBO",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  FIMPERAQUIS,\n  DATAPAGTO,\n  IRRF,\n  BASEIRRF,\n  LIQUIDO\nFROM PFUFERIASRECIBO\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [
-      {
-        "label": "PFUFERIASRECIBO",
-        "sql": "SELECT ZMIGRA_PFUFERIASRECIBO.*\nFROM ZMIGRA_PFUFERIASRECIBO\nLEFT JOIN PFUFERIASRECIBO\n   ON PFUFERIASRECIBO.CODCOLIGADA          = ZMIGRA_PFUFERIASRECIBO.CODCOLIGADA\n  AND PFUFERIASRECIBO.CHAPA            = ZMIGRA_PFUFERIASRECIBO.CHAPA\n  AND FORMAT(CAST(LEFT(PFUFERIASRECIBO.FIMPERAQUIS, 10) AS DATE), 'ddMMyyyy')  = ZMIGRA_PFUFERIASRECIBO.[Data final do período aquisitivo]\n  AND FORMAT(CAST(LEFT(PFUFERIASRECIBO.DATAPAGTO, 10) AS DATE), 'ddMMyyyy')  = ZMIGRA_PFUFERIASRECIBO.[Data de pagamento das férias]\n  AND (PFUFERIASRECIBO.IRRF = CAST(REPLACE(ZMIGRA_PFUFERIASRECIBO.[Desconto de Irrf], ',', '.') AS FLOAT) OR (PFUFERIASRECIBO.IRRF IS NULL AND CAST(REPLACE(ZMIGRA_PFUFERIASRECIBO.[Desconto de Irrf], ',', '.') AS FLOAT) IS NULL))\n  AND (PFUFERIASRECIBO.BASEIRRF = CAST(REPLACE(ZMIGRA_PFUFERIASRECIBO.[Base de Irrf], ',', '.') AS FLOAT) OR (PFUFERIASRECIBO.BASEIRRF IS NULL AND CAST(REPLACE(ZMIGRA_PFUFERIASRECIBO.[Base de Irrf], ',', '.') AS FLOAT) IS NULL))\n  AND (PFUFERIASRECIBO.LIQUIDO = CAST(REPLACE(ZMIGRA_PFUFERIASRECIBO.[Valor Líquido do Recibo de Fêrias], ',', '.') AS FLOAT) OR (PFUFERIASRECIBO.LIQUIDO IS NULL AND CAST(REPLACE(ZMIGRA_PFUFERIASRECIBO.[Valor Líquido do Recibo de Fêrias], ',', '.') AS FLOAT) IS NULL))\nWHERE PFUFERIASRECIBO.CHAPA IS NULL\nORDER BY 1,2"
-      }
-    ],
-    "title": "RECIBO DE FERIAS"
-  },
-  {
-    "table": "PFUFERIASVERBAS",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  FIMPERAQUIS,\n  DATAPAGTO,\n  CODEVENTO,\n  REF,\n  VALOR\nFROM PFUFERIASVERBAS\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [
-      {
-        "label": "PFUFERIASVERBAS",
-        "sql": "SELECT ZMIGRA_PFUFERIASVERBAS.*\nFROM ZMIGRA_PFUFERIASVERBAS\nLEFT JOIN PFUFERIASVERBAS\n   ON PFUFERIASVERBAS.CODCOLIGADA          = ZMIGRA_PFUFERIASVERBAS.CODCOLIGADA\n  AND PFUFERIASVERBAS.CHAPA            = ZMIGRA_PFUFERIASVERBAS.CHAPA\n  AND FORMAT(CAST(LEFT(PFUFERIASVERBAS.FIMPERAQUIS, 10) AS DATE), 'ddMMyyyy')  = ZMIGRA_PFUFERIASVERBAS.[Data final do período aquisitivo]\n  AND FORMAT(CAST(LEFT(PFUFERIASVERBAS.DATAPAGTO, 10) AS DATE), 'ddMMyyyy')  = ZMIGRA_PFUFERIASVERBAS.[Data de pagamento das férias]\n  AND PFUFERIASVERBAS.CODEVENTO           = ZMIGRA_PFUFERIASVERBAS.CODEVENTO\n  AND (PFUFERIASVERBAS.REF = CAST(REPLACE(ZMIGRA_PFUFERIASVERBAS.[Valor referência do evento], ',','.') AS FLOAT) OR (PFUFERIASVERBAS.REF IS NULL AND CAST(REPLACE(ZMIGRA_PFUFERIASVERBAS.[Valor referência do evento], ',','.') AS FLOAT) IS NULL))\n  AND (PFUFERIASVERBAS.VALOR = CAST(REPLACE(ZMIGRA_PFUFERIASVERBAS.[Valor da verba], ',','.') AS FLOAT) OR (PFUFERIASVERBAS.VALOR IS NULL AND CAST(REPLACE(ZMIGRA_PFUFERIASVERBAS.[Valor da verba], ',','.') AS FLOAT) IS NULL))\nWHERE PFUFERIASVERBAS.CHAPA IS NULL\nORDER BY 1,2"
-      }
-    ],
-    "title": "VERBAS DE FERIAS"
-  },
-  {
-    "table": "PFHSTSAL",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DTMUDANCA,\n  MOTIVO,\n  SALARIO\nFROM PFHSTSAL\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [
-      {
-        "label": "PFHSTSAL",
-        "sql": "SELECT ZMIGRA_PFHSTSAL.*\nFROM ZMIGRA_PFHSTSAL\nLEFT JOIN PFHSTSAL\n   ON PFHSTSAL.CODCOLIGADA      = ZMIGRA_PFHSTSAL.CODCOLIGADA\n  AND PFHSTSAL.CHAPA       = ZMIGRA_PFHSTSAL.Chapa\n  AND FORMAT(CAST(LEFT(PFHSTSAL.DTMUDANCA, 10) AS DATE), 'ddMMyyyy') = LEFT(ZMIGRA_PFHSTSAL.[Data de mudança (ddmmaaaa hh:mm:ss)],8)\n  AND PFHSTSAL.MOTIVO       = ZMIGRA_PFHSTSAL.[Motivo de alteração salarial]\n  AND (PFHSTSAL.SALARIO = CAST(REPLACE(ZMIGRA_PFHSTSAL.[Valor atual do salário],',','.') AS FLOAT) OR (PFHSTSAL.SALARIO IS NULL AND CAST(REPLACE(ZMIGRA_PFHSTSAL.[Valor atual do salário],',','.') AS FLOAT) IS NULL))\nWHERE PFHSTSAL.CHAPA IS NULL"
-      }
-    ],
-    "title": "HISTORIO DE SALARIO"
-  },
-  {
-    "table": "PFHSTFCO",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DTMUDANCA,\n  MOTIVO,\n  CODFUNCAO\nFROM PFHSTFCO\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [
-      {
-        "label": "PFHSTFCO",
-        "sql": "SELECT ZMIGRA_PFHSTFCO.*\nFROM ZMIGRA_PFHSTFCO\nLEFT JOIN PFHSTFCO\n   ON PFHSTFCO.CODCOLIGADA      = ZMIGRA_PFHSTFCO.CODCOLIGADA\n  AND PFHSTFCO.CHAPA       = ZMIGRA_PFHSTFCO.Chapa\n  AND FORMAT(CAST(LEFT(PFHSTFCO.DTMUDANCA, 10) AS DATE), 'ddMMyyyy') = LEFT(ZMIGRA_PFHSTFCO.[Data da Mudança (ddmmaaaa hh:mm:ss)],8)\n  AND PFHSTFCO.MOTIVO       = ZMIGRA_PFHSTFCO.[Código do Motivo da Mud. De Função]\n  AND PFHSTFCO.CODFUNCAO      = ZMIGRA_PFHSTFCO.[Código da Função]\nWHERE PFHSTFCO.CHAPA IS NULL"
-      }
-    ],
-    "title": "HISTORIO DE FUNCAO"
-  },
-  {
-    "table": "PFHSTSEC",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DTMUDANCA,\n  MOTIVO,\n  CODSECAO\nFROM PFHSTSEC\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [
-      {
-        "label": "PFHSTSEC",
-        "sql": "SELECT ZMIGRA_PFHSTSEC.*\nFROM ZMIGRA_PFHSTSEC\nLEFT JOIN PFHSTSEC\n   ON PFHSTSEC.CODCOLIGADA      = ZMIGRA_PFHSTSEC.CODCOLIGADA\n  AND PFHSTSEC.CHAPA       = ZMIGRA_PFHSTSEC.Chapa\n  AND FORMAT(CAST(LEFT(PFHSTSEC.DTMUDANCA, 10) AS DATE), 'ddMMyyyy') = LEFT(ZMIGRA_PFHSTSEC.[Data da Mudança (ddmmaaaa hh:mm:ss)],8)\n  AND PFHSTSEC.MOTIVO       = ZMIGRA_PFHSTSEC.[Código do Motivo da Mud. De Seção]\n  AND PFHSTSEC.CODSECAO       = ZMIGRA_PFHSTSEC.[Código da Seção]\nWHERE PFHSTSEC.CHAPA IS NULL"
-      }
-    ],
-    "title": "HISTORIO DE SECAO"
-  },
-  {
-    "table": "PFHSTSIT",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DATAMUDANCA,\n  MOTIVO,\n  NOVASITUACAO\nFROM PFHSTSIT\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [
-      {
-        "label": "PFHSTSIT",
-        "sql": "SELECT ZMIGRA_PFHSTSIT.*\nFROM ZMIGRA_PFHSTSIT\nLEFT JOIN PFHSTSIT\n   ON PFHSTSIT.CODCOLIGADA      = ZMIGRA_PFHSTSIT.CODCOLIGADA\n  AND PFHSTSIT.CHAPA       = ZMIGRA_PFHSTSIT.Chapa\n  AND FORMAT(CAST(LEFT(PFHSTSIT.DATAMUDANCA, 10) AS DATE), 'ddMMyyyy') = LEFT(ZMIGRA_PFHSTSIT.DATAMUDANCA,8)\n  AND PFHSTSIT.MOTIVO       = ZMIGRA_PFHSTSIT.MOTIVO\n  AND PFHSTSIT.NOVASITUACAO      = ZMIGRA_PFHSTSIT.NOVASITUACAO\nWHERE PFHSTSIT.CHAPA IS NULL"
-      }
-    ],
-    "title": "HISTORIO DE SITUACAO"
-  },
-  {
-    "table": "PFHSTCSD",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DTCONTRIBUICAO,\n  CODSINDICATO\nFROM PFHSTCSD\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [
-      {
-        "label": "PFHSTCSD",
-        "sql": "SELECT ZMIGRA_PFHSTCSD.*\nFROM ZMIGRA_PFHSTCSD\nLEFT JOIN PFHSTCSD\n   ON PFHSTCSD.CODCOLIGADA       = ZMIGRA_PFHSTCSD.CODCOLIGADA\n  AND PFHSTCSD.CHAPA        = ZMIGRA_PFHSTCSD.Chapa\n  AND FORMAT(CAST(LEFT(PFHSTCSD.DTCONTRIBUICAO, 10) AS DATE), 'ddMMyyyy') = LEFT(ZMIGRA_PFHSTCSD.[Data de contribuição],8)\n  AND PFHSTCSD.CODSINDICATO       = ZMIGRA_PFHSTCSD.[Código do sindicato]\nWHERE PFHSTCSD.CHAPA IS NULL"
-      }
-    ],
-    "title": "HISTORIO DE CONTRIBUICAO SINDICAL"
-  },
-  {
-    "table": "PFHSTNDP",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DTMUDANCA,\n  NRODEPENDIRRF,\n  NRODEPENDSALFAM\nFROM PFHSTNDP\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [],
-    "title": "HISTORIO DE NÚMERO DE DEPENDENTES"
-  },
-  {
-    "table": "PFHSTAFT",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  DTINICIO,\n  DTFINAL,\n  TIPO,\n  MOTIVO\nFROM PFHSTAFT\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [
-      {
-        "label": "PFHSTAFT",
-        "sql": "SELECT ZMIGRA_PFHSTAFT.*\nFROM ZMIGRA_PFHSTAFT\nLEFT JOIN PFHSTAFT\n   ON PFHSTAFT.CODCOLIGADA                      = ZMIGRA_PFHSTAFT.CODCOLIGADA\n  AND PFHSTAFT.CHAPA                            = ZMIGRA_PFHSTAFT.Chapa\n  AND FORMAT(CAST(LEFT(PFHSTAFT.DTINICIO, 10) AS DATE), 'ddMMyyyy')     = ZMIGRA_PFHSTAFT.[Data de início]\n\nAND (\n (\n  PFHSTAFT.DTFINAL IS NULL AND ZMIGRA_PFHSTAFT.[Data final] IS NULL\n ) OR (\n  FORMAT(CAST(LEFT(PFHSTAFT.DTFINAL, 10) AS DATE), 'ddMMyyyy')      = ZMIGRA_PFHSTAFT.[Data final]\n )\n  )\n  AND PFHSTAFT.TIPO                             = ZMIGRA_PFHSTAFT.Tipo\n  AND PFHSTAFT.MOTIVO                           = ZMIGRA_PFHSTAFT.[Motivo do afastamento]\nWHERE PFHSTAFT.CHAPA IS NULL\nORDER BY 1,2"
-      }
-    ],
-    "title": "HISTORIO DE AFASTAMENTO"
-  },
-  {
-    "table": "PFPERFF",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  ANOCOMP,\n  MESCOMP,\n  NROPERIODO,\n  BASEINSS,\n  BASEIRRF,\n  BASEFGTS\nFROM PFPERFF\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [
-      {
-        "label": "PFPERFF",
-        "sql": "SELECT\n ZMIGRA_PFPERFF.*\nFROM ZMIGRA_PFPERFF\nLEFT JOIN PFPERFF\n   ON PFPERFF.CODCOLIGADA = ZMIGRA_PFPERFF.CODCOLIGADA\n  AND PFPERFF.CHAPA   = ZMIGRA_PFPERFF.CHAPA\n  AND PFPERFF.ANOCOMP  = ZMIGRA_PFPERFF.ANOCOMP\n  AND PFPERFF.MESCOMP  = ZMIGRA_PFPERFF.MESCOMP\n  AND PFPERFF.NROPERIODO = ZMIGRA_PFPERFF.NROPERIODO\n  AND (PFPERFF.BASEINSS = CAST(REPLACE(ZMIGRA_PFPERFF.BASEINSS,',','.') AS FLOAT) OR (PFPERFF.BASEINSS IS NULL AND CAST(REPLACE(ZMIGRA_PFPERFF.BASEINSS,',','.') AS FLOAT) IS NULL))\n  AND (PFPERFF.BASEIRRF = CAST(REPLACE(ZMIGRA_PFPERFF.BASEIRRF,',','.') AS FLOAT) OR (PFPERFF.BASEIRRF IS NULL AND CAST(REPLACE(ZMIGRA_PFPERFF.BASEIRRF,',','.') AS FLOAT) IS NULL))\n  AND (PFPERFF.BASEFGTS = CAST(REPLACE(ZMIGRA_PFPERFF.BASEFGTS,',','.') AS FLOAT) OR (PFPERFF.BASEFGTS IS NULL AND CAST(REPLACE(ZMIGRA_PFPERFF.BASEFGTS,',','.') AS FLOAT) IS NULL))\nWHERE PFPERFF.CHAPA IS NULL"
-      }
-    ],
-    "title": "PERIODO DE FICHA FINANCEIRA"
-  },
-  {
-    "table": "PFFINANC",
-    "rmSql": "SELECT\n  CODCOLIGADA,\n  CHAPA,\n  ANOCOMP,\n  MESCOMP,\n  NROPERIODO,\n  CODEVENTO,\n  DTPAGTO,\n  REF,\n  VALOR,\n  VALORORIGINAL\nFROM PFFINANC\nWHERE CODCOLIGADA = {{CODCOLIGADA}}",
-    "validations": [
-      {
-        "label": "PFFINANC",
-        "sql": "SELECT\n ZMIGRA_PFFINANC.*\nFROM ZMIGRA_PFFINANC\nLEFT JOIN PFFINANC\n  ON ZMIGRA_PFFINANC.CODCOLIGADA = PFFINANC.CODCOLIGADA\n  AND ZMIGRA_PFFINANC.CHAPA = PFFINANC.CHAPA\n  AND ZMIGRA_PFFINANC.[Ano de Competência] = PFFINANC.ANOCOMP\n  AND ZMIGRA_PFFINANC.[Mês de Competência] = PFFINANC.MESCOMP\n  AND ZMIGRA_PFFINANC.[Número do Período] = PFFINANC.NROPERIODO\n  AND ZMIGRA_PFFINANC.[Código do Evento] = PFFINANC.CODEVENTO\n  AND ZMIGRA_PFFINANC.[Data de Pagamento] = FORMAT(CAST(LEFT(PFFINANC.DTPAGTO, 10) AS DATE), 'ddMMyyyy')\n  AND (CAST(REPLACE(ZMIGRA_PFFINANC.[Referência],',','.') AS float) = PFFINANC.REF OR (CAST(REPLACE(ZMIGRA_PFFINANC.[Referência],',','.') AS float) IS NULL AND PFFINANC.REF IS NULL))\n  AND (CAST(REPLACE(ZMIGRA_PFFINANC.[Valor],',','.') AS float) = PFFINANC.VALOR OR (CAST(REPLACE(ZMIGRA_PFFINANC.[Valor],',','.') AS float) IS NULL AND PFFINANC.VALOR IS NULL))\n  AND (CAST(REPLACE(ZMIGRA_PFFINANC.[Valor original],',','.') AS float) = PFFINANC.VALORORIGINAL OR (CAST(REPLACE(ZMIGRA_PFFINANC.[Valor original],',','.') AS float) IS NULL AND PFFINANC.VALORORIGINAL IS NULL))\nWHERE PFFINANC.CHAPA IS NULL"
-      }
-    ],
-    "title": "FICHA FINANCEIRA"
-  }
+const K = { key: true };
+const CHAVE = [['CODCOLIGADA', 'CODCOLIGADA', 'int', K], ['CHAPA', 'CHAPA', 'text', K]];
+
+const MODEL = [
+  { table: 'PFDEPEND', title: 'Dependentes', source: 'ZMIGRA_PFDEPEND',
+    fields: [...CHAVE, ['NRODEPEND', 'Nº do Dependente', 'int', K], ['NOME', 'Nome do Dependente', 'text'], ['CPF', 'CPF do Dependente', 'text', { mode: 'ignorar' }], ['DTNASCIMENTO', 'Data de Nasc. Do Dependente', 'date', { mode: 'ignorar' }]],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'Nº do Dependente' }] },
+  { table: 'PFUFERIAS', title: 'Período aquisitivo', source: 'ZMIGRA_PFUFERIAS',
+    fields: [...CHAVE, ['FIMPERAQUIS', 'Data final do período aquisitivo', 'date', K], ['INICIOPERAQUIS', 'Data inicial do período aquisitivo', 'date'], ['PERIODOABERTO', 'Indicativo de período aquisitivo aberto', 'int', { mode: 'ignorar' }]],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'Indicativo de período aquisitivo aberto', desc: true }, { col: 'Data final do período aquisitivo' }] },
+  { table: 'PFUFERIASPER', title: 'Período de gozo', source: 'ZMIGRA_PFUFERIASPER',
+    fields: [...CHAVE, ['FIMPERAQUIS', 'Data final do período aquisitivo', 'date', K], ['DATAPAGTO', 'Data de pagamento das férias', 'date', K], ['DATAINICIO', 'Data de início das férias', 'date'], ['DATAFIM', 'Data de fim das férias', 'date'], ['DATAAVISO', 'Data de aviso das férias', 'date']],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'Data final do período aquisitivo' }] },
+  { table: 'PFUFERIASRECIBO', title: 'Recibo de férias', source: 'ZMIGRA_PFUFERIASRECIBO',
+    fields: [...CHAVE, ['FIMPERAQUIS', 'Data final do período aquisitivo', 'date', K], ['DATAPAGTO', 'Data de pagamento das férias', 'date', K], ['IRRF', 'Desconto de Irrf', 'num'], ['BASEIRRF', 'Base de Irrf', 'num'], ['LIQUIDO', 'Valor Líquido do Recibo de Férias', 'num']],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'Data final do período aquisitivo' }] },
+  { table: 'PFUFERIASVERBAS', title: 'Verbas de férias', source: 'ZMIGRA_PFUFERIASVERBAS',
+    fields: [...CHAVE, ['FIMPERAQUIS', 'Data final do período aquisitivo', 'date', K], ['DATAPAGTO', 'Data de pagamento das férias', 'date', K], ['CODEVENTO', 'CODEVENTO', 'text', K], ['REF', 'Valor referência do evento', 'num'], ['VALOR', 'Valor da verba', 'num']],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'Data final do período aquisitivo' }, { col: 'CODEVENTO' }] },
+  { table: 'PFHSTSAL', title: 'Histórico de salário', source: 'ZMIGRA_PFHSTSAL',
+    fields: [...CHAVE, ['DTMUDANCA', 'Data de mudança (ddmmaaaa hh:mm:ss)', 'date', K], ['NROSALARIO', 'Número do salário', 'int', K], ['MOTIVO', 'Motivo de alteração salarial', 'text'], ['SALARIO', 'Valor atual do salário', 'num']],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'Valor atual do salário', num: true }] },
+  { table: 'PFHSTFCO', title: 'Histórico de função', source: 'ZMIGRA_PFHSTFCO',
+    fields: [...CHAVE, ['DTMUDANCA', 'Data da Mudança (ddmmaaaa hh:mm:ss)', 'date', K], ['MOTIVO', 'Código do Motivo da Mud. De Função', 'text'], ['CODFUNCAO', 'Código da Função', 'text']],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'Data da Mudança (ddmmaaaa hh:mm:ss)' }] },
+  { table: 'PFHSTSEC', title: 'Histórico de seção', source: 'ZMIGRA_PFHSTSEC',
+    fields: [...CHAVE, ['DTMUDANCA', 'Data da Mudança (ddmmaaaa hh:mm:ss)', 'date', K], ['MOTIVO', 'Código do Motivo da Mud. De Seção', 'text'], ['CODSECAO', 'Código da Seção', 'text']],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'Data da Mudança (ddmmaaaa hh:mm:ss)' }] },
+  // PFHSTSIT: duas mudanças no mesmo dia (ex.: 38→A e 39→R) vêm com a mesma hora na carga; o RM separa somando 1 minuto. Como a
+  // data compara pelo dia, a NOVASITUACAO entra na chave (visto na BOA LOCAÇÃO: dia+situação é único no RM, dia sozinho não).
+  { table: 'PFHSTSIT', title: 'Histórico de situação', source: 'ZMIGRA_PFHSTSIT',
+    fields: [...CHAVE, ['DATAMUDANCA', 'DATAMUDANCA', 'date', K], ['NOVASITUACAO', 'NOVASITUACAO', 'text', K], ['MOTIVO', 'MOTIVO', 'text']],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'DATAMUDANCA' }] },
+  { table: 'PFHSTCSD', title: 'Contribuição sindical', source: 'ZMIGRA_PFHSTCSD',
+    fields: [...CHAVE, ['DTCONTRIBUICAO', 'Data de contribuição', 'date', K], ['CODSINDICATO', 'Código do sindicato', 'text']],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'Data de contribuição' }] },
+  { table: 'PFHSTNDP', title: 'Nº de dependentes', source: 'ZMIGRA_PFHSTNDEP',
+    fields: [...CHAVE, ['DTMUDANCA', 'Data de mudança (ddmmaaaa hh:mm:ss)', 'date', K], ['NRODEPENDIRRF', 'Número de dep. que incidem no IRRF', 'int'], ['NRODEPENDSALFAM', 'Número de dependentes de salário família', 'int']],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'Data de mudança (ddmmaaaa hh:mm:ss)' }] },
+  { table: 'PFHSTAFT', title: 'Afastamentos', source: 'ZMIGRA_PFHSTAFT',
+    fields: [...CHAVE, ['DTINICIO', 'Data de início', 'date', K], ['DTFINAL', 'Data final', 'date'], ['TIPO', 'Tipo', 'text'], ['MOTIVO', 'Motivo do afastamento', 'text']],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'Data de início' }] },
+  { table: 'PFPERFF', title: 'Períodos da ficha financeira', source: 'ZMIGRA_PFPERFF',
+    fields: [...CHAVE, ['ANOCOMP', 'ANOCOMP', 'int', K], ['MESCOMP', 'MESCOMP', 'int', K], ['NROPERIODO', 'NROPERIODO', 'int', K], ['BASEINSS', 'BASEINSS', 'num'], ['BASEIRRF', 'BASEIRRF', 'num'], ['BASEFGTS', 'BASEFGTS', 'num']],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'ANOCOMP' }, { col: 'MESCOMP' }, { col: 'NROPERIODO' }] },
+  { table: 'PFFINANC', title: 'Ficha financeira', source: 'ZMIGRA_PFFINANC',
+    fields: [...CHAVE, ['ANOCOMP', 'Ano de Competência', 'int', K], ['MESCOMP', 'Mês de Competência', 'int', K], ['NROPERIODO', 'Número do Período', 'int', K], ['CODEVENTO', 'Código do Evento', 'text', K],
+      ['DTPAGTO', 'Data de Pagamento', 'date'], ['REF', 'Referência', 'num'], ['VALOR', 'Valor', 'num'], ['VALORORIGINAL', 'Valor original', 'num']],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'Ano de Competência' }, { col: 'Mês de Competência' }, { col: 'Número do Período' }, { col: 'Código do Evento' }] },
 ];
 
-const COMPLEMENT = [];
+const KINDS = new Set(['int', 'text', 'num', 'date']);
+const RM_COL = /^[A-Z][A-Z0-9_]{0,63}$/;
+function fieldOf([rm, src, kind, opt = {}]) {
+  if (!RM_COL.test(rm) || !KINDS.has(kind) || !src) throw new Error(`Modelo da Folha: campo inválido ${rm}`);
+  return { rm, src, kind, key: !!opt.key, mode: opt.key ? 'exato' : opt.mode || 'exato' };
+}
+
+const TABLES = MODEL.map((m) => {
+  const fields = m.fields.map(fieldOf);
+  const rmSql = `SELECT\n${fields.map((f) => `  ${f.rm}`).join(',\n')}\nFROM ${m.table}\nWHERE CODCOLIGADA = {{CODCOLIGADA}}`;
+  return { table: m.table, title: m.title, rmSql, validations: [{ label: m.table, source: m.source, folha: true }], folha: { table: m.table, source: m.source, fields, txtOrder: m.txtOrder } };
+});
+
+const COMPLEMENT = []; // a Folha gera o complemento das próprias linhas da carga (folha.js), não de TXT + chaves
 
 module.exports = { TABLES, COMPLEMENT };

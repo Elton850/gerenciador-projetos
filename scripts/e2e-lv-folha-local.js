@@ -1,7 +1,9 @@
-// Teste local das VALIDAÇÕES da Folha no SQL Server LOCAL (nunca produção, nunca o RM): cria o banco descartável GP_LV_FOLHA_TESTE,
-// grava a cópia de cada tabela do RM como a ferramenta grava (tudo NVARCHAR, gravação em massa) e cria as ZMIGRA_* com as colunas
-// que as validações usam. Confere que as 13 validações compilam e que uma linha que existe no RM não aparece como "não subiu"
-// (datas em texto + FORMAT(CAST(... AS DATE)), números com vírgula na carga × ponto no RM). Apaga o banco no fim.
+// Teste local da validação da FOLHA no SQL Server LOCAL (nunca produção, nunca o RM): cria o banco descartável GP_LV_FOLHA_TESTE,
+// grava a cópia de cada tabela do RM como a ferramenta grava (tudo NVARCHAR, gravação em massa, valores como a API devolve: data
+// ISO com fuso, número com ponto) e cria as ZMIGRA_* no layout do TXT (+ CODCOLIGADA, tudo texto: data ddmmaaaa, número com vírgula).
+// Por tabela, na coligada 1: linha 1 igual ao RM (sobe), linha 2 com a chave no RM e um valor diferente (DIVERGE), linha 3 fora do
+// RM (FALTA); na coligada 3: linha 4 (o RM não tem a coligada 3). Confere contagens, quebra por coligada, CSV, TXT complementar
+// e "RM sem linhas". Apaga o banco no fim.
 // Uso: node scripts/e2e-lv-folha-local.js
 'use strict';
 const fs = require('fs');
@@ -17,17 +19,22 @@ const master = { server: 'localhost', auth: 'windows', database: 'master' };
 const conn = { server: 'localhost', auth: 'windows', database: DB };
 const run = (c, sql) => core.withPool(c, '', (h) => new h.sql.Request(h.pool).batch(sql));
 const q = (s) => `[${s.replace(/]/g, ']]')}]`;
+const lit = (v) => (v === null ? 'NULL' : `N'${String(v).replace(/'/g, "''")}'`);
 
-// Uma linha "do RM" (como a API devolve: data ISO com fuso, visto nos backups reais) e a linha equivalente da carga (TXT do Hop).
-// A data com hora (DTMUDANCA) prova que a validação compara só o dia (LEFT 10), como o arquivo de origem.
-const D = '2024-03-05T00:00:00-03:00'; const DDMM = '05032024';
-const RM = { CODCOLIGADA: 1, CHAPA: '00001', NOME: 'FULANO', NRODEPEND: 1, CPF: '00000000000', DTNASCIMENTO: D, FIMPERAQUIS: D, INICIOPERAQUIS: D, PERIODOABERTO: 1, DATAPAGTO: D, DATAINICIO: D, DATAFIM: D, DATAAVISO: D,
-  IRRF: 10.5, BASEIRRF: 1000.25, LIQUIDO: 900.75, CODEVENTO: '001', REF: 30, VALOR: 1234.5, DTMUDANCA: '2024-03-05T14:37:12-03:00', MOTIVO: '01', SALARIO: 2500.1, CODFUNCAO: '10', CODSECAO: '01.01', DATAMUDANCA: D, NOVASITUACAO: 'A',
-  DTCONTRIBUICAO: D, CODSINDICATO: '05', NRODEPENDIRRF: 1, NRODEPENDSALFAM: 0, DTINICIO: D, DTFINAL: null, TIPO: 'P', ANOCOMP: 2024, MESCOMP: 3, NROPERIODO: 1, BASEINSS: 1000.25, BASEFGTS: 1000.25, DTPAGTO: D, VALORORIGINAL: 1234.5 };
-function cargaValue(col, rmCol) { // valor da carga para a coluna da ZMIGRA, a partir do nome usado na validação
-  if (/^Data|DATAMUDANCA$/i.test(col)) return /hh:mm/.test(col) || col === 'DATAMUDANCA' ? `${DDMM} 00:00:00` : DDMM;
-  if (rmCol !== undefined && typeof rmCol === 'number') return String(rmCol).replace('.', ',');
-  return rmCol === undefined ? null : rmCol;
+// Valor da linha r (1..4) para o campo, no RM e na carga. bump: o valor da carga difere do RM (linha DIVERGE).
+function values(f, r, coligada, bump = false) {
+  if (f.rm === 'CODCOLIGADA') return { rm: String(coligada), z: String(coligada) };
+  if (f.rm === 'CHAPA') return { rm: `0000${r}`, z: `0000${r}` };
+  const d = (x) => String(x).padStart(2, '0');
+  switch (f.kind) {
+    case 'int': return { rm: String(r), z: String(bump ? r + 1 : r) };
+    case 'num': return { rm: `${r}0.5`, z: `${bump ? r + 1 : r}0,5` };
+    case 'date': { // hora no RM ≠ hora na carga: compara só o dia
+      const day = d(bump ? r + 10 : r);
+      return { rm: `2024-03-${d(r)}T14:37:12-03:00`, z: /hh:mm|^DATAMUDANCA$/i.test(f.src) ? `${day}032024 00:00:00` : `${day}032024` };
+    }
+    default: return { rm: `T${r}`, z: bump ? `X${r}` : `T${r}` };
+  }
 }
 
 (async () => {
@@ -37,44 +44,50 @@ function cargaValue(col, rmCol) { // valor da carga para a coluna da ZMIGRA, a p
     const sys = C.systemOf('folha');
     const ctx = { progress: () => {}, isCancelled: () => false };
     for (const t of sys.tables) {
-      const cols = C.outputColumns(C.renderRm(t, { coligada: 1, periods: '' }));
+      const fields = t.folha.fields;
+      const diff = fields.find((f) => !f.key && f.mode !== 'ignorar');
+      assert.ok(diff, `${t.table}: sem campo de valor comparado`);
+      // RM: linhas 1 e 2 da coligada 1
       const file = path.join(tmp, `${t.table}.json`);
-      fs.writeFileSync(file, JSON.stringify({ columns: cols, rows: [cols.map((c) => (RM[c] === null || RM[c] === undefined ? null : String(RM[c])))] }));
-      const r = await SQLM.replace(core, conn, '', { table: t.table, rowsFile: file, allowed: [t.table] }, ctx);
-      assert.equal(r.mode, 'bulk', t.table);
-      for (const v of t.validations) {
-        const src = C.sourceOf(v.sql);
-        const used = new Set([...v.sql.matchAll(new RegExp(`${src}\\.(?:\\[([^\\]]+)\\]|(\\w+))`, 'g'))].map((m) => m[1] || m[2]).filter((c) => c !== '*'));
-        const rmOf = (c) => { const k = Object.keys(RM).find((x) => x.toUpperCase() === c.toUpperCase()); if (k) return RM[k];
-          const map = { 'Nome do Dependente': 'NOME', 'Desconto de Irrf': 'IRRF', 'Base de Irrf': 'BASEIRRF', 'Valor Líquido do Recibo de Fêrias': 'LIQUIDO', 'Valor referência do evento': 'REF', 'Valor da verba': 'VALOR',
-            'Motivo de alteração salarial': 'MOTIVO', 'Valor atual do salário': 'SALARIO', 'Código do Motivo da Mud. De Função': 'MOTIVO', 'Código da Função': 'CODFUNCAO', 'Código do Motivo da Mud. De Seção': 'MOTIVO',
-            'Código da Seção': 'CODSECAO', 'Código do sindicato': 'CODSINDICATO', 'Data final': 'DTFINAL', 'Motivo do afastamento': 'MOTIVO', 'Ano de Competência': 'ANOCOMP', 'Mês de Competência': 'MESCOMP',
-            'Número do Período': 'NROPERIODO', 'Código do Evento': 'CODEVENTO', 'Referência': 'REF', 'Valor': 'VALOR', 'Valor original': 'VALORORIGINAL' };
-          return RM[map[c]]; };
-        const list = [...used];
-        await run(conn, `CREATE TABLE dbo.${q(src)} (${list.map((c) => `${q(c)} NVARCHAR(200) NULL`).join(', ')})`);
-        const vals = list.map((c) => { const rv = rmOf(c); const cv = c === 'Data final' && rv === null ? null : cargaValue(c, rv); return cv === null ? 'NULL' : `N'${String(cv).replace(/'/g, "''")}'`; });
-        // carga com DUAS coligadas num arquivo só (como as ZMIGRA da BOA LOCAÇÃO): coligada 1 = linha igual ao RM + CHAPA 99999
-        // (não subiu); coligada 3 = linha que não está no RM (o RM só tem a coligada 1)
-        const other = list.map((c, i) => (c.toUpperCase() === 'CODCOLIGADA' ? "N'3'" : vals[i]));
-        await run(conn, `INSERT dbo.${q(src)} VALUES (${vals.join(', ')}), (${list.map((c) => (/^CHAPA$|^Chapa$/.test(c) ? "N'99999'" : vals[list.indexOf(c)])).join(', ')}), (${other.join(', ')})`);
-      }
+      fs.writeFileSync(file, JSON.stringify({ columns: fields.map((f) => f.rm), rows: [1, 2].map((r) => fields.map((f) => values(f, r, 1).rm)) }));
+      const rep = await SQLM.replace(core, conn, '', { table: t.table, rowsFile: file, allowed: [t.table] }, ctx);
+      assert.equal(rep.mode, 'bulk', t.table);
+      // carga: layout do TXT + CODCOLIGADA (já é o 1º campo do modelo)
+      const zRows = [[1, 1, false], [2, 1, true], [3, 1, false], [4, 3, false]]
+        .map(([r, col, bump]) => fields.map((f) => values(f, r, col, bump && f === diff).z));
+      await run(conn, `CREATE TABLE dbo.${q(t.folha.source)} (${fields.map((f) => `${q(f.src)} NVARCHAR(200) NULL`).join(', ')});
+        INSERT dbo.${q(t.folha.source)} VALUES ${zRows.map((row) => `(${row.map(lit).join(', ')})`).join(', ')}`);
     }
-    const items = sys.tables.flatMap((t) => t.validations.map((v) => ({ label: v.label, sql: v.sql, source: C.sourceOf(v.sql), file: path.join(tmp, `NAO_SUBIU_${v.label}.csv`) })));
-    const val = (extra) => SQLM.validate(core, conn, '', { items, ...extra }, { progress: () => {} });
-    // sem coligadas (como antes): a carga inteira — a coligada 3 entra como "não subiu"
-    for (const v of await val({})) { assert.equal(v.error, undefined, `${v.label}: ${v.error}`); assert.deepEqual([v.label, v.carga, v.missing], [v.label, 3, 2], v.label); }
-    // só a coligada 1: a coligada 3 da carga fica de fora
-    for (const v of await val({ coligadas: [1] })) {
-      assert.equal(v.error, undefined, `${v.label}: ${v.error}`);
-      assert.deepEqual([v.label, v.carga, v.missing, v.scoped, v.byColigada], [v.label, 2, 1, true, [{ coligada: 1, carga: 2, missing: 1 }]], `${v.label}: a linha igual ao RM sobe; só a CHAPA 99999 "não subiu"`);
+    const items = (dir, extra = {}) => sys.tables.map((t) => ({ label: t.table, source: t.folha.source, folha: t.folha, rules: { tables: {} }, dir, ...extra }));
+    const val = async (name, opts, extra) => {
+      const dir = path.join(tmp, name); fs.mkdirSync(dir);
+      const out = await SQLM.validate(core, conn, '', { items: items(dir, extra), ...opts }, { progress: () => {} });
+      for (const v of out) assert.equal(v.error, undefined, `${v.label}: ${v.error}`);
+      return out;
+    };
+
+    // só a coligada 1: 1 FALTA (TXT de 1 linha) + 1 DIVERGE (CSV com o campo divergente)
+    for (const v of await val('c1', { coligadas: [1] })) {
+      assert.deepEqual([v.carga, v.falta, v.diverge, v.scoped], [3, 1, 1, true], v.label);
+      assert.deepEqual(v.byColigada, [{ coligada: 1, carga: 3, missing: 2, falta: 1, diverge: 1 }], v.label);
+      assert.equal(v.files.txt.length, 1, v.label);
+      const txt = fs.readFileSync(v.files.txt[0].file, 'utf8');
+      assert.equal(txt.split('\r\n').length, 2, `${v.label}: uma linha no TXT, CRLF`);
+      assert.ok(txt.startsWith('00003;'), `${v.label}: TXT sem CODCOLIGADA, começa pela CHAPA`);
+      assert.match(path.basename(v.files.txt[0].file), /_COL_1\.txt$/, v.label);
+      const div = fs.readFileSync(v.files.diverge, 'utf8');
+      assert.match(div, /CAMPOS DIVERGENTES/, v.label);
+      assert.equal(div.trim().split('\r\n').length, 2, `${v.label}: cabeçalho + 1 linha`);
     }
-    // coligadas 1 e 3: quebra por coligada (a 3 não está no RM: 100% "não subiu")
-    for (const v of await val({ coligadas: [1, 3] })) assert.deepEqual([v.carga, v.missing, v.byColigada], [3, 2, [{ coligada: 1, carga: 2, missing: 1 }, { coligada: 3, carga: 1, missing: 1 }]], v.label);
-    // RM sem linhas nas coligadas: toda a carga delas "não subiu", sem comparar com a cópia da base
-    const empty = await SQLM.validate(core, conn, '', { items: items.map((i) => ({ ...i, rmEmpty: true })), coligadas: [3] }, { progress: () => {} });
-    for (const v of empty) assert.deepEqual([v.carga, v.missing, v.rmEmpty], [1, 1, true], v.label);
-    console.log(`e2e Validação de Carga (Folha): OK — ${items.length} validações compilaram e casaram com a cópia em texto, por coligada`);
+    // coligadas 1 e 3: a 3 não está no RM (100% FALTA), um TXT por coligada
+    for (const v of await val('c13', { coligadas: [1, 3] })) {
+      assert.deepEqual([v.carga, v.falta, v.diverge], [4, 2, 1], v.label);
+      assert.deepEqual(v.byColigada.map((b) => [b.coligada, b.carga, b.falta, b.diverge]), [[1, 3, 1, 1], [3, 1, 1, 0]], v.label);
+      assert.deepEqual(v.files.txt.map((x) => [x.coligada, x.rows]), [[1, 1], [3, 1]], v.label);
+    }
+    // RM sem linhas na coligada 3: toda a carga dela é FALTA, sem comparar com a cópia da base
+    for (const v of await val('vazio', { coligadas: [3] }, { rmEmpty: true })) assert.deepEqual([v.carga, v.falta, v.diverge, v.rmEmpty], [1, 1, 0, true], v.label);
+    console.log(`e2e Validação de Carga (Folha): OK — ${sys.tables.length} tabelas: FALTA × DIVERGE, TXT por coligada e RM vazio`);
   } finally {
     await run(master, `ALTER DATABASE [${DB}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${DB}]`).catch(() => {});
     fs.rmSync(tmp, { recursive: true, force: true });

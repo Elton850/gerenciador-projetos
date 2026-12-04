@@ -1807,3 +1807,30 @@ p.lv-callout { padding-left: 12px; }
 .lv-row-acts .lv-toggle { margin-top: 0; }
 .lv-table td:first-child { min-width: 240px; }
 .lv-row-acts { flex-wrap: nowrap; }
+
+/* Validação de Carga — Folha: regras de comparação (recolhidas), Falta × Diverge e downloads */
+.lv-rules { margin-top: 10px; border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; background: var(--s0); }
+.lv-rules > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; list-style: none; flex-wrap: wrap; }
+.lv-rules > summary::-webkit-details-marker { display: none; }
+.lv-rules > summary::before { content: '▸'; color: var(--muted); font-size: 11px; }
+.lv-rules[open] > summary::before { content: '▾'; }
+.lv-rules-body { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.lv-rules-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 8px; }
+.lv-rule { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; }
+.lv-rule-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.lv-fields { display: flex; flex-wrap: wrap; gap: 6px; }
+.lv-field { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 5px; background: var(--s2); font-size: 12px; }
+.lv-field > span { white-space: nowrap; }
+.lv-field select { font-size: 12px; padding: 1px 4px; height: auto; width: auto; flex: none; }
+.lv-field.changed { outline: 1px solid var(--accent); }
+.lv-field input.lv-tol { width: 5.5em; flex: none; font-size: 12px; padding: 1px 4px; }
+.lv-excl { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+.lv-excl-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.lv-excl-row input[type="text"], .lv-excl-row input { width: auto; flex: 1 1 14em; max-width: 28em; min-width: 10em; font-size: 12px; padding: 2px 6px; }
+.lv-excl-row select { width: auto; flex: none; font-size: 12px; padding: 1px 4px; }
+.lv-warn-n { color: var(--warn-text); font-weight: 600; }
+.lv-tag.warn { color: var(--warn-text); border-color: color-mix(in srgb, var(--warn-text) 35%, transparent); }
+.lv-dl { white-space: nowrap; }
+.lv-dl > * { display: inline-flex; vertical-align: middle; }
+.lv-dl > * + * { margin-left: 4px; }
+.lv-dl .lv-dl-sel { width: auto; font-size: 12px; padding: 1px 4px; height: auto; }

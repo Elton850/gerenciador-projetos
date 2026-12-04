@@ -10,8 +10,10 @@
 // falhar (driver/servidor que não aceite), a transação é desfeita e a tabela é gravada de novo pelo INSERT em lotes (plano B).
 'use strict';
 const fs = require('fs');
+const path = require('path');
 const { checkReadOnly } = require('../db-explorer/readonly');
 const C = require('./catalog'); // regras puras (filtro de coligada na validação)
+const F = require('./folha'); // Folha: comparação estruturada (FALTA × DIVERGE) e TXT do Hop
 
 const q = (s) => `[${String(s).replace(/\]/g, ']]')}]`;
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
@@ -172,6 +174,11 @@ async function validate(core, conn, password, { items, coligadas = null }, { pro
     let done = 0;
     for (const it of items) {
       if (it.skip) { out.push({ label: it.label, source: it.source, error: it.skip, skipped: true }); progress({ done: ++done, total: items.length, table: it.label }); continue; }
+      if (it.folha) {
+        try { out.push(await validateFolha(req, it, coligadas)); } catch (e) { out.push({ label: it.label, source: it.source, folha: true, error: core.friendly(e) }); }
+        progress({ done: ++done, total: items.length, table: it.label });
+        continue;
+      }
       const chk = checkReadOnly(it.sql);
       if (!chk.ok) throw new Error(`Validação ${it.label} bloqueada: ${chk.errors.join(' ')}`);
       try {
@@ -206,6 +213,94 @@ async function validate(core, conn, password, { items, coligadas = null }, { pro
   });
 }
 
+// ---------- Folha: carga × cópia do RM, FALTA × DIVERGE (só leitura, dentro da transação desfeita de validate) ----------
+async function columnsOf(req, table) {
+  const r = await req().input('t', `[dbo].${q(table)}`).query("SELECT c.name, t.name AS type FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID(@t, 'U') ORDER BY c.column_id");
+  return r.recordset.map((x) => ({ name: x.name, type: x.type }));
+}
+// Lê uma consulta em streaming, linha a linha (arrays), respeitando a velocidade do disco (pausa a leitura até os arquivos drenarem).
+function streamRows(req, sql, onRow, sinks, onColumns = null) {
+  return new Promise((resolve, reject) => {
+    let columns = null; let failed = null; let rows = 0; let waiting = 0;
+    req.stream = true; req.arrayRowMode = true;
+    req.on('recordset', (cols) => { columns = (Array.isArray(cols) ? cols : Object.values(cols).sort((a, b) => a.index - b.index)).map((c) => c.name); if (onColumns) onColumns(columns); });
+    req.on('row', (r) => {
+      rows++;
+      onRow(Array.isArray(r) ? r : columns.map((c) => r[c]));
+      for (const s of sinks.values()) if (s.writableNeedDrain && !s.lvWaiting) { s.lvWaiting = true; waiting++; req.pause(); s.once('drain', () => { s.lvWaiting = false; if (--waiting === 0) req.resume(); }); }
+    });
+    req.on('error', (e) => { failed = e; });
+    req.on('done', () => (failed ? reject(failed) : resolve({ columns, rows })));
+    req.query(sql);
+  });
+}
+const closeAll = (sinks) => Promise.all([...sinks.values()].map((s) => new Promise((ok, ko) => { s.once('error', ko); s.end(ok); })));
+
+// it: { label, source, folha (modelo da tabela), rules, rmEmpty, dir } → contagens, CSV/TXT e o SQL que rodou.
+async function validateFolha(req, it, coligadas) {
+  const src = checkName(it.source, 'tabela'); const rmTable = checkName(it.folha.table, 'tabela');
+  const base = { label: it.label, source: src, folha: true };
+  const zCols = await columnsOf(req, src);
+  if (!zCols.length) return { ...base, error: `Tabela da carga ${src} não existe na base.` };
+  const rmCols = it.rmEmpty ? [] : await columnsOf(req, rmTable);
+  if (!it.rmEmpty && !rmCols.length) return { ...base, error: `A cópia do RM (dbo.${rmTable}) não existe na base: extraia a tabela do RM antes (Conferir → Extrair do RM e validar).` };
+  const b = F.build(it.folha, { zCols, rmCols, coligadas, rules: it.rules, rmEmpty: !!it.rmEmpty });
+  if (b.error) return { ...base, error: b.error };
+  const cargaTotal = await countOf(req, src);
+  const g = (await req().query(b.sql.carga)).recordset;
+  const cargaBy = new Map(g.map((x) => [x.c === null ? null : Number(x.c), Number(x.n)]));
+  const carga = g.reduce((n, x) => n + Number(x.n), 0);
+  const excluded = b.sql.excluded ? Number((await req().query(b.sql.excluded)).recordset[0].n) : 0;
+  const dupKeys = b.sql.dup ? Number((await req().query(b.sql.dup)).recordset[0].n) : 0;
+  const label = String(it.label).replace(/[^A-Za-z0-9]+/g, '_');
+  const csvHead = (cols) => `\uFEFF${cols.map(csvCell).join(';')}\r\n`;
+  const nOut = b.outColumns.length;
+
+  // FALTA → FALTA_<tabela>.csv + COMPLEMENTO\COL_<n>\<TABELA>_COL_<n>.txt (layout do Hop, sem CODCOLIGADA)
+  const sinks = new Map(); const faltaBy = new Map(); const txt = new Map(); let enclosed = 0; let noColigada = 0;
+  const faltaCsv = path.join(it.dir, `FALTA_${label}.csv`);
+  const sink = (key, file, head) => { if (!sinks.has(key)) { fs.mkdirSync(path.dirname(file), { recursive: true }); const s = fs.createWriteStream(file); if (head) s.write(head); sinks.set(key, s); } return sinks.get(key); };
+  const falta = await streamRows(req(), b.sql.falta, (r) => {
+    const col = r[nOut] === null || r[nOut] === undefined ? null : Number(r[nOut]);
+    faltaBy.set(col, (faltaBy.get(col) || 0) + 1);
+    sink('csv', faltaCsv, csvHead(b.outColumns)).write(`${r.slice(0, nOut).map(csvCell).join(';')}\r\n`);
+    if (b.txt.pending) return;
+    if (col === null) { noColigada++; return; }
+    const n = F.txtName(src, col);
+    const file = path.join(it.dir, 'COMPLEMENTO', n.folder, n.file);
+    const l = F.txtLine(b.txt.index.map((i) => r[i]), b.txt.kinds);
+    enclosed += l.enclosed;
+    sink(`txt${col}`, file).write(l.line);
+    const t = txt.get(col) || { coligada: col, file, rows: 0 }; t.rows++; txt.set(col, t);
+  }, sinks);
+  await closeAll(sinks); sinks.clear();
+
+  // DIVERGE → DIVERGE_<tabela>.csv (carga + CAMPOS DIVERGENTES + valores do RM)
+  const divBy = new Map(); let divergeRows = 0; const divergeCsv = path.join(it.dir, `DIVERGE_${label}.csv`);
+  if (b.sql.diverge) {
+    let head = null;
+    const d = await streamRows(req(), b.sql.diverge, (r) => {
+      const col = r[r.length - 1] === null || r[r.length - 1] === undefined ? null : Number(r[r.length - 1]);
+      divBy.set(col, (divBy.get(col) || 0) + 1);
+      sink('div', divergeCsv, head).write(`${r.slice(0, -1).map(csvCell).join(';')}\r\n`);
+    }, sinks, (cols) => { head = csvHead(cols.slice(0, -1)); });
+    divergeRows = d.rows;
+  }
+  await closeAll(sinks);
+
+  const order = coligadas && coligadas.length ? coligadas : [...cargaBy.keys()].filter((c) => c !== null).sort((x, y) => x - y);
+  const byColigada = order.map((c) => { const fa = faltaBy.get(c) || 0; const dv = divBy.get(c) || 0; return { coligada: c, carga: cargaBy.get(c) || 0, missing: fa + dv, falta: fa, diverge: dv }; });
+  const warnings = [...b.warnings];
+  if (b.txt.pending && falta.rows) warnings.push(`TXT não gerado: ${b.txt.pending}`);
+  if (noColigada) warnings.push(`${noColigada} linha(s) FALTA sem coligada numérica na carga: ficaram só no CSV`);
+  if (enclosed) warnings.push(`${enclosed} campo(s) com ";" ou aspas: foram entre aspas no TXT (confira o layout antes de importar)`);
+  if (dupKeys) warnings.push(`${dupKeys} linha(s) da carga com a chave repetida (${b.keyCols.join(' + ')}): o RM guarda uma só`);
+  return { ...base, carga, cargaTotal, excluded, dupKeys, falta: falta.rows, diverge: divergeRows, missing: falta.rows + divergeRows,
+    scoped: b.scoped, rmEmpty: !!it.rmEmpty, byColigada, keyCols: b.keyCols, compared: b.compared, notes: b.notes, warnings,
+    files: { falta: falta.rows ? faltaCsv : null, diverge: divergeRows ? divergeCsv : null, txt: [...txt.values()].sort((x, y) => x.coligada - y.coligada) },
+    file: falta.rows ? faltaCsv : null, sql: b.sql.falta, sqlDiverge: b.sql.diverge };
+}
+
 // Colunas da chave de uma tabela do RM gravada na base (para o complemento). Só leitura.
 async function keys(core, conn, password, { table, columns }) {
   return readTx(core, conn, password, async (req) => {
@@ -220,4 +315,4 @@ async function keys(core, conn, password, { table, columns }) {
   });
 }
 
-module.exports = { precheck, dump, replace, validate, keys, assertGenerated, csvCell };
+module.exports = { precheck, dump, replace, validate, keys, assertGenerated, csvCell, validateFolha, columnsOf };

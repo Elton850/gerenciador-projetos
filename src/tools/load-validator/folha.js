@@ -1,0 +1,269 @@
+// Validação de Carga — FOLHA: comparação estruturada carga (ZMIGRA_*) × cópia do RM gravada na base de migração. Regras PURAS
+// (sem banco): regras por base, resolução tolerante das colunas, montagem do SQL (só leitura) e o layout do TXT do Hop.
+//
+// Para cada linha da carga (nas coligadas escolhidas, menos as excluídas pelas regras):
+//   NO RM   = existe no RM um registro com a mesma CHAVE (PK do RM) e os mesmos valores comparados;
+//   FALTA   = a chave não existe no RM → vai para o TXT complementar (layout do Hop, um arquivo por coligada) e FALTA_<tabela>.csv;
+//   DIVERGE = a chave existe com outro valor → DIVERGE_<tabela>.csv (carga + campos divergentes + valor do RM lado a lado).
+//             Não entra no TXT: importar de novo duplicaria ou seria recusado; é para conferir.
+// "Não subiu" (como antes) = FALTA + DIVERGE.
+// Normalização dos dois lados (na base, SQL Server): texto aparado (vazio = nulo), inteiros e valores com vírgula ou ponto,
+// datas comparadas pelo dia (carga ddmmaaaa[ hh:mm:ss] × RM ISO, texto ou tipo data). Valores: vazio conta como 0.
+// Regras da base (tela): por campo de valor — exato | tolerância (valores) | ignorar zeros à esquerda (textos) | não comparar;
+// por tabela — ignorar linhas da carga com <campo> em <valores>. Chave: exato (textos aceitam "zeros à esquerda").
+'use strict';
+const { checkReadOnly } = require('../db-explorer/readonly');
+
+const qn = (s) => `[${String(s).replace(/]/g, ']]')}]`;
+const lit = (s) => `N'${String(s).replace(/'/g, "''")}'`;
+const fail = (message, code = 'LV_RULES_INVALID') => Object.assign(new Error(message), { status: 400, code });
+
+// ---------- Regras por base ----------
+const MODE_LABEL = { exato: 'exato', tolerancia: 'tolerância', zeros: 'ignorar zeros à esquerda', ignorar: 'não comparar' };
+function modesFor(f) {
+  if (f.key) return f.kind === 'text' ? ['exato', 'zeros'] : ['exato'];
+  if (f.kind === 'num') return ['exato', 'tolerancia', 'ignorar'];
+  if (f.kind === 'text') return ['exato', 'zeros', 'ignorar'];
+  return ['exato', 'ignorar'];
+}
+const VALUE_RE = /^[\p{L}\p{N} ._/-]{1,40}$/u;
+const MAX_VALUES = 300;
+const MAX_EXCLUDE = 5;
+const TOL_MIN = 0.000001;
+const TOL_MAX = 1e9;
+
+// Entrada da tela → regras limpas (só o que difere do padrão do modelo). Campo/modo/valor fora do permitido = erro claro.
+function cleanRules(input, tables) {
+  const out = { tables: {} };
+  const src = input && typeof input === 'object' && input.tables && typeof input.tables === 'object' ? input.tables : {};
+  for (const t of tables) {
+    const r = src[t.table];
+    if (!r || typeof r !== 'object' || !t.folha) continue;
+    const def = t.folha; const tr = {}; const fields = {};
+    for (const f of def.fields) {
+      const x = r.fields && typeof r.fields === 'object' ? r.fields[f.rm] : null;
+      if (!x || typeof x !== 'object') continue;
+      const mode = String(x.mode || '');
+      if (!modesFor(f).includes(mode)) throw fail(`${t.table}.${f.rm}: “${MODE_LABEL[mode] || mode}” não se aplica a este campo.`);
+      if (mode === 'tolerancia') {
+        const tol = Number(String(x.tol ?? '').replace(',', '.'));
+        if (!(tol >= TOL_MIN && tol <= TOL_MAX)) throw fail(`${t.table}.${f.rm}: informe a tolerância (ex.: 0,01).`);
+        fields[f.rm] = { mode, tol };
+      } else if (mode !== f.mode) fields[f.rm] = { mode };
+    }
+    if (Object.keys(fields).length) tr.fields = fields;
+    const exclude = [];
+    for (const e of Array.isArray(r.exclude) ? r.exclude : []) {
+      const f = def.fields.find((x) => x.rm === String(e && e.field));
+      if (!f) throw fail(`${t.table}: campo de exclusão desconhecido (${e && e.field}).`);
+      const raw = Array.isArray(e.values) ? e.values : String(e.values ?? '').split(/[,;\n]+/);
+      const values = [...new Set(raw.map((v) => String(v).trim()).filter(Boolean))];
+      if (!values.length) continue;
+      if (values.length > MAX_VALUES) throw fail(`${t.table}: no máximo ${MAX_VALUES} valores por exclusão.`);
+      for (const v of values) if (!VALUE_RE.test(v)) throw fail(`${t.table}: valor “${v}” inválido para exclusão (só letras, números, espaço, ponto, hífen, barra e sublinhado; até 40 caracteres).`);
+      exclude.push({ field: f.rm, values });
+    }
+    if (exclude.length > MAX_EXCLUDE) throw fail(`${t.table}: no máximo ${MAX_EXCLUDE} exclusões.`);
+    if (exclude.length) tr.exclude = exclude;
+    if (Object.keys(tr).length) out.tables[t.table] = tr;
+  }
+  return out;
+}
+
+// Texto curto das regras de uma tabela (resumo e tela). Vazio = padrão do modelo.
+function describeRules(def, rules) {
+  const tr = (rules && rules.tables && rules.tables[def.table]) || {};
+  const out = [];
+  for (const [col, x] of Object.entries(tr.fields || {})) out.push(`${col}: ${x.mode === 'tolerancia' ? `tolerância ${String(x.tol).replace('.', ',')}` : MODE_LABEL[x.mode]}`);
+  for (const e of tr.exclude || []) out.push(`ignora ${e.field} em ${e.values.length > 6 ? `${e.values.slice(0, 6).join(', ')}… (${e.values.length})` : e.values.join(', ')}`);
+  return out;
+}
+
+// ---------- Colunas ----------
+// Comparação tolerante: sem acento, sem caixa, pontuação/espaços como um só separador ("Fêrias" = "Férias", "Chapa" = "CHAPA").
+const normName = (s) => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+function resolver(cols) {
+  const list = (cols || []).map((c) => ({ name: String(c.name), type: String(c.type || '').toLowerCase() }));
+  return (want) => {
+    const w = String(want);
+    const exact = list.find((c) => c.name.toLowerCase() === w.toLowerCase());
+    if (exact) return exact;
+    const n = normName(w);
+    const hits = list.filter((c) => normName(c.name) === n);
+    return hits.length === 1 ? hits[0] : null;
+  };
+}
+
+// ---------- Expressões (SQL Server) ----------
+const DATE_TYPES = new Set(['date', 'datetime', 'datetime2', 'smalldatetime', 'datetimeoffset']);
+const NUM_TYPES = new Set(['int', 'bigint', 'smallint', 'tinyint', 'decimal', 'numeric', 'float', 'real', 'money', 'smallmoney', 'bit']);
+const txtOf = (x, n = 400) => `LTRIM(RTRIM(CAST(${x} AS NVARCHAR(${n}))))`;
+function normExpr(kind, mode, x, type) {
+  if (kind === 'int') return NUM_TYPES.has(type) ? `TRY_CAST(${x} AS BIGINT)` : `TRY_CAST(TRY_CAST(NULLIF(REPLACE(${txtOf(x, 100)}, N',', N'.'), N'') AS DECIMAL(38, 6)) AS BIGINT)`;
+  if (kind === 'num') return NUM_TYPES.has(type) ? `TRY_CAST(${x} AS FLOAT)` : `TRY_CAST(NULLIF(REPLACE(${txtOf(x, 100)}, N',', N'.'), N'') AS FLOAT)`;
+  if (kind === 'date') {
+    if (DATE_TYPES.has(type)) return `REPLACE(CONVERT(NCHAR(10), CAST(${x} AS DATE), 103), N'/', N'')`;
+    const t = txtOf(x, 40);
+    // RM (texto ISO "2024-03-05T00:00:00-03:00") → ddmmaaaa; carga "ddmmaaaa[ hh:mm:ss]" ou "dd/mm/aaaa" → ddmmaaaa
+    return `CASE WHEN SUBSTRING(${t}, 5, 1) = N'-' THEN REPLACE(CONVERT(NCHAR(10), TRY_CONVERT(DATE, LEFT(${t}, 10)), 103), N'/', N'') ELSE NULLIF(LEFT(REPLACE(${t}, N'/', N''), 8), N'') END`;
+  }
+  const t = txtOf(x);
+  return mode === 'zeros' ? `NULLIF(SUBSTRING(${t}, PATINDEX(N'%[^0]%', ${t} + N'.'), 400), N'')` : `NULLIF(${t}, N'')`;
+}
+const tolLit = (t) => Number(t).toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+function eqExpr(u, a = 'Z', b = 'R') {
+  const x = `${a}.${qn(u.alias)}`; const y = `${b}.${qn(u.alias)}`;
+  if (u.f.kind === 'num') return `ABS(ISNULL(${x}, 0) - ISNULL(${y}, 0)) <= ${tolLit(u.mode === 'tolerancia' ? u.tol : TOL_MIN)}`;
+  return `(${x} = ${y} OR (${x} IS NULL AND ${y} IS NULL))`;
+}
+
+function assertRead(sql, what) {
+  const r = checkReadOnly(sql);
+  if (!r.ok) throw new Error(`Consulta ${what} bloqueada pela trava de leitura: ${r.errors.join(' ')}`);
+  return r.sql;
+}
+
+// ---------- Montagem ----------
+// def: item .folha do modelo; zCols/rmCols: [{ name, type }] na ordem das colunas (sys.columns); coligadas: lista ou null;
+// rmEmpty: o RM não tem linhas nas coligadas (toda a carga é FALTA, sem comparar com cópia antiga).
+// Devolve { error } ou { sql: { carga, excluded, falta, diverge, dup }, outColumns, txt, keyCols, compared, warnings, notes, scoped }.
+function build(def, { zCols, rmCols = [], coligadas = null, rules = null, rmEmpty = false }) {
+  const Zr = resolver(zCols); const Rr = resolver(rmCols);
+  const tr = (rules && rules.tables && rules.tables[def.table]) || {};
+  const warnings = []; const notes = [];
+  if (!zCols || !zCols.length) return { error: `Tabela da carga ${def.source} não existe na base.` };
+  if (!rmEmpty && !(rmCols && rmCols.length)) return { error: `A cópia do RM (dbo.${def.table}) não existe na base: extraia a tabela do RM antes.` };
+  const zColig = Zr('CODCOLIGADA');
+  const cols = coligadas && coligadas.length ? coligadas.map(Number) : null;
+  if (cols && cols.some((c) => !Number.isInteger(c) || c < 0 || c > 32767)) return { error: 'Coligada inválida.' };
+  let colZ;
+  const zWhere = [];
+  if (zColig) {
+    colZ = `TRY_CAST(Z0.${qn(zColig.name)} AS INT)`;
+    if (cols) zWhere.push(`${colZ} IN (${cols.join(', ')})`);
+  } else {
+    if (!cols || cols.length !== 1) return { error: `A carga ${def.source} não tem a coluna CODCOLIGADA: informe UMA coligada (cada carga sem a coluna é de uma coligada só).` };
+    colZ = `CAST(${cols[0]} AS INT)`;
+    notes.push(`carga sem CODCOLIGADA: tratada como coligada ${cols[0]}`);
+  }
+  const used = []; const lackingKey = [];
+  def.fields.forEach((f) => {
+    const fr = (tr.fields && tr.fields[f.rm]) || {};
+    const mode = fr.mode || f.mode;
+    if (mode === 'ignorar') return;
+    const z = f.rm === 'CODCOLIGADA' ? { name: null } : Zr(f.src);
+    if (!z) { if (f.key) lackingKey.push(f.src); else warnings.push(`coluna “${f.src}” não existe na carga: ${f.rm} não foi comparado`); return; }
+    if (z.name && z.name !== f.src && z.name.toLowerCase() !== f.src.toLowerCase()) notes.push(`“${z.name}” da carga usada como “${f.src}”`);
+    const r = rmEmpty ? { name: f.rm, type: '' } : Rr(f.rm);
+    if (!r) { warnings.push(f.key ? `a cópia do RM não tem ${f.rm} (chave): comparada sem ela — extraia a tabela do RM de novo` : `a cópia do RM não tem ${f.rm}: campo não comparado — extraia a tabela do RM de novo`); return; }
+    const i = used.length + 1;
+    used.push({ f, mode, tol: fr.tol, z, r, alias: `${f.key ? 'LV~K' : 'LV~V'}${i}`, raw: `LV~R${i}` });
+  });
+  if (lackingKey.length) return { error: `A carga ${def.source} não tem a(s) coluna(s) da chave: ${lackingKey.join(', ')}. Confira o nome no layout.` };
+  const keys = used.filter((u) => u.f.key); const vals = used.filter((u) => !u.f.key);
+  if (!rmEmpty && !keys.some((u) => u.f.rm !== 'CODCOLIGADA' && u.f.rm !== 'CHAPA')) return { error: `A cópia do RM (dbo.${def.table}) não tem as colunas da chave (${def.fields.filter((f) => f.key).map((f) => f.rm).join(', ')}): extraia a tabela do RM de novo.` };
+
+  // exclusões (lado da carga; nulo nunca é excluído)
+  const notExcluded = [];
+  for (const e of tr.exclude || []) {
+    const f = def.fields.find((x) => x.rm === e.field);
+    const z = f && (f.rm === 'CODCOLIGADA' ? (zColig ? { name: zColig.name, type: zColig.type } : null) : Zr(f.src));
+    if (!z) { warnings.push(`exclusão por ${e.field} ignorada: a coluna não existe na carga`); continue; }
+    const x = normExpr(f.kind === 'date' ? 'date' : 'text', 'exato', `Z0.${qn(z.name)}`, z.type);
+    notExcluded.push(`(${x} IS NULL OR ${x} NOT IN (${e.values.map(lit).join(', ')}))`);
+  }
+  const zSel = [`${colZ} AS ${qn('LV~COL')}`, ...used.map((u) => `${u.f.rm === 'CODCOLIGADA' ? colZ : normExpr(u.f.kind, u.mode, `Z0.${qn(u.z.name)}`, u.z.type)} AS ${qn(u.alias)}`)];
+  const zFrom = `FROM [dbo].${qn(def.source)} AS Z0`;
+  const zAll = [...zWhere, ...notExcluded];
+  const cteZ = `Z AS (\n  SELECT Z0.*,\n    ${zSel.join(',\n    ')}\n  ${zFrom}${zAll.length ? `\n  WHERE ${zAll.join('\n    AND ')}` : ''}\n)`;
+  const rSel = used.flatMap((u) => [`${u.f.rm === 'CODCOLIGADA' ? `TRY_CAST(R0.${qn(u.r.name)} AS INT)` : normExpr(u.f.kind, u.mode, `R0.${qn(u.r.name)}`, u.r.type)} AS ${qn(u.alias)}`, ...(u.f.key ? [] : [`R0.${qn(u.r.name)} AS ${qn(u.raw)}`])]);
+  const cteR = `R AS (\n  SELECT ${rSel.join(',\n    ')}\n  FROM [dbo].${qn(def.table)} AS R0${cols && Rr('CODCOLIGADA') ? `\n  WHERE TRY_CAST(R0.${qn(Rr('CODCOLIGADA').name)} AS INT) IN (${cols.join(', ')})` : ''}\n)`;
+  const keyEq = keys.map((u) => `R.${qn(u.alias)} = Z.${qn(u.alias)}`).join(' AND ');
+
+  // saída: colunas da carga na ordem da tabela (+ a coligada calculada, para separar os TXT)
+  const outColumns = zCols.map((c) => c.name);
+  const outSel = outColumns.map((c) => `Z.${qn(c)}`).join(', ');
+  const order = [];
+  for (const o of def.txtOrder || []) {
+    if (o.col === 'CODCOLIGADA') { order.push(`Z.${qn('LV~COL')}`); continue; }
+    const z = Zr(o.col); if (!z) continue;
+    order.push(`${o.num ? normExpr('num', 'exato', `Z.${qn(z.name)}`, z.type) : `Z.${qn(z.name)}`}${o.desc ? ' DESC' : ''}`);
+  }
+  const orderBy = order.length ? `\nORDER BY ${order.join(', ')}` : '';
+
+  const sql = {};
+  sql.carga = assertRead(`WITH ${cteZ}\nSELECT Z.${qn('LV~COL')} AS c, COUNT_BIG(*) AS n FROM Z GROUP BY Z.${qn('LV~COL')}`, 'de contagem');
+  sql.excluded = notExcluded.length ? assertRead(`SELECT COUNT_BIG(*) AS n ${zFrom}\nWHERE ${[...zWhere, `NOT (${notExcluded.join(' AND ')})`].join('\n  AND ')}`, 'de exclusões') : null;
+  sql.dup = keys.length ? assertRead(`WITH ${cteZ}\nSELECT ISNULL(SUM(D.n), 0) AS n FROM (SELECT COUNT_BIG(*) AS n FROM Z GROUP BY ${[`Z.${qn('LV~COL')}`, ...keys.filter((u) => u.f.rm !== 'CODCOLIGADA').map((u) => `Z.${qn(u.alias)}`)].join(', ')} HAVING COUNT_BIG(*) > 1) AS D`, 'de chaves repetidas') : null;
+  if (rmEmpty) {
+    sql.falta = assertRead(`WITH ${cteZ}\nSELECT ${outSel}, Z.${qn('LV~COL')}\nFROM Z${orderBy}`, 'FALTA');
+    sql.diverge = null;
+  } else {
+    sql.falta = assertRead(`WITH ${cteZ},\n${cteR}\nSELECT ${outSel}, Z.${qn('LV~COL')}\nFROM Z\nWHERE NOT EXISTS (SELECT 1 FROM R WHERE ${keyEq})${orderBy}`, 'FALTA');
+    if (vals.length) {
+      const diff = vals.map((u) => `CASE WHEN ${eqExpr(u)} THEN N'' ELSE ${lit(`${u.f.rm} `)} END`);
+      const score = vals.map((u) => `CASE WHEN ${eqExpr(u)} THEN 0 ELSE 1 END`).join(' + ');
+      // Em conjunto (sem laço por linha — a cópia do RM não tem índice): G = combinações distintas chave+valores da carga; P = cada
+      // uma × as linhas do RM com a mesma chave (junção por hash), numeradas pela quantidade de diferenças. DIVERGE = a melhor
+      // linha do RM ainda difere (equivale a "não existe linha do RM com a chave e todos os valores iguais"); mostra essa linha.
+      const kv = [...keys, ...vals].map((u) => `Z.${qn(u.alias)}`).join(', ');
+      const same = (u) => (u.f.key ? `P.${qn(u.alias)} = Z.${qn(u.alias)}` : `(P.${qn(u.alias)} = Z.${qn(u.alias)} OR (P.${qn(u.alias)} IS NULL AND Z.${qn(u.alias)} IS NULL))`);
+      sql.diverge = assertRead(`WITH ${cteZ},\n${cteR},\nG AS (SELECT DISTINCT ${kv} FROM Z),\n`
+        + `P AS (\n  SELECT ${kv}, RTRIM(CONCAT(${diff.join(', ')}, N'')) AS ${qn('CAMPOS DIVERGENTES')}, ${vals.map((u) => `R.${qn(u.raw)} AS ${qn(`RM ${u.f.rm}`)}`).join(', ')},\n`
+        + `    ${score} AS ${qn('LV~S')}, ROW_NUMBER() OVER (PARTITION BY ${kv} ORDER BY ${score}) AS ${qn('LV~N')}\n  FROM G AS Z JOIN R ON ${keyEq}\n)\n`
+        + `SELECT ${outSel}, P.${qn('CAMPOS DIVERGENTES')}, ${vals.map((u) => `P.${qn(`RM ${u.f.rm}`)}`).join(', ')}, Z.${qn('LV~COL')}\nFROM Z\n`
+        + `JOIN P ON ${[...keys, ...vals].map(same).join(' AND ')}\nWHERE P.${qn('LV~N')} = 1 AND P.${qn('LV~S')} > 0${orderBy}`, 'DIVERGE');
+    } else sql.diverge = null;
+  }
+
+  // TXT: colunas da carga sem CODCOLIGADA (layout do Hop), com a conversão pelo tipo da coluna
+  const txtCols = zCols.filter((c) => String(c.name).toUpperCase() !== 'CODCOLIGADA');
+  const kinds = txtCols.map((c) => txtType(c.type));
+  const bad = txtCols.filter((c, i) => !kinds[i]);
+  const txt = { columns: txtCols.map((c) => c.name), index: txtCols.map((c) => outColumns.indexOf(c.name)), kinds, pending: bad.length ? `tipo sem conversão conferida para o TXT: ${bad.map((c) => `${c.name} (${c.type})`).join(', ')}` : null };
+  return { sql, outColumns, txt, keyCols: keys.map((u) => u.f.rm), compared: vals.map((u) => (u.mode === 'exato' ? u.f.rm : `${u.f.rm} (${u.mode === 'tolerancia' ? `±${String(u.tol).replace('.', ',')}` : MODE_LABEL[u.mode]})`)), warnings, notes, scoped: !!(zColig && cols) };
+}
+
+// ---------- TXT do Hop ----------
+// Linha como o Apache Hop grava a ZMIGRA (Text file output dos pipelines de entregáveis, conferido byte a byte): trim, separador
+// ";", aspas só se o valor tiver ";" ou aspas, UTF-8 sem BOM, CRLF. Inteiro como está; decimal/float como o Java (Double.toString:
+// 1 → "1.0"); nulo → vazio. Tipos sem conversão conferida (data, bit, binário…) não geram TXT (a tabela fica pendente no resumo).
+const TXT_TEXT = new Set(['char', 'varchar', 'nchar', 'nvarchar', 'text', 'ntext', 'sysname']);
+const TXT_INT = new Set(['int', 'bigint', 'smallint', 'tinyint']);
+const TXT_DOUBLE = new Set(['decimal', 'numeric', 'float', 'real', 'money', 'smallmoney']);
+function javaDouble(x) {
+  const n = Number(x);
+  if (!Number.isFinite(n)) return String(n);
+  if (n === 0) return Object.is(n, -0) ? '-0.0' : '0.0';
+  const a = Math.abs(n);
+  if (a >= 1e-3 && a < 1e7) { const s = String(n); return /[.e]/i.test(s) ? s : `${s}.0`; }
+  const [m, e] = n.toExponential().split('e');
+  return `${m.includes('.') ? m : `${m}.0`}E${Number(e)}`;
+}
+function txtType(type) {
+  const t = String(type || '').toLowerCase();
+  return TXT_TEXT.has(t) ? 'text' : TXT_INT.has(t) ? 'int' : TXT_DOUBLE.has(t) ? 'double' : null;
+}
+function txtLine(values, kinds) {
+  let enclosed = 0;
+  const cells = values.map((v, i) => {
+    if (v === null || v === undefined) return '';
+    const s = kinds[i] === 'double' ? javaDouble(v) : kinds[i] === 'int' ? String(v) : String(v).trim();
+    if (s.includes(';') || s.includes('"')) { enclosed++; return `"${s.replace(/"/g, '""')}"`; }
+    return s;
+  });
+  return { line: `${cells.join(';')}\r\n`, enclosed };
+}
+// Nome como nos entregáveis: ZMIGRA_PFFINANC + coligada 5 → COL_5\PFFINANC_COL_5.txt
+function txtName(source, coligada) {
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(String(source))) throw new Error(`Tabela da carga inválida: ${source}`);
+  const c = Number(coligada);
+  if (!Number.isInteger(c) || c < 0 || c > 32767) throw new Error('Coligada inválida.');
+  return { folder: `COL_${c}`, file: `${String(source).replace(/^ZMIGRA_/i, '')}_COL_${c}.txt` };
+}
+
+// Modelo para a tela: campos com os modos permitidos (sem SQL).
+const publicModel = (tables) => tables.filter((t) => t.folha).map((t) => ({ table: t.table, title: t.title, source: t.folha.source,
+  fields: t.folha.fields.map((f) => ({ rm: f.rm, src: f.src, kind: f.kind, key: f.key, mode: f.mode, modes: modesFor(f) })) }));
+
+module.exports = { MODE_LABEL, modesFor, cleanRules, describeRules, normName, resolver, normExpr, build, javaDouble, txtType, txtLine, txtName, publicModel };

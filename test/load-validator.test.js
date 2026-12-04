@@ -17,6 +17,7 @@ const db = require('../src/db');
 const C = require('../src/tools/load-validator/catalog');
 const RM = require('../src/tools/load-validator/rm');
 const SQLM = require('../src/tools/load-validator/sql');
+const F = require('../src/tools/load-validator/folha');
 const { checkReadOnly } = require('../src/tools/db-explorer/readonly');
 const { createFakeRm } = require('./fake-rm');
 
@@ -67,7 +68,7 @@ test('várias coligadas: "= n" ou "IN (...)" no RM (SQL comum) e filtro na valid
         assert.match(one, /CODCOLIGADA = 2\b/, t.table); assert.doesNotMatch(one, /\bIN \(1, 2, 5\)/);
         assert.match(many, /CODCOLIGADA IN \(1, 2, 5\)/, t.table); assert.doesNotMatch(many, /= 2\b/);
       } else assert.equal(one, many, t.table);
-      for (const v of t.validations) {
+      for (const v of t.validations.filter((x) => x.sql)) { // a Folha é estruturada (folha.js): testada à parte
         const s = C.scopeValidation(v.sql, C.sourceOf(v.sql), [1, 2]);
         assert.ok(checkReadOnly(s).ok, v.label);
         assert.match(s, new RegExp(String.raw`\nWHERE \([\s\S]+\)\n  AND TRY_CAST\(\[${C.sourceOf(v.sql)}\]\.\[CODCOLIGADA\] AS INT\) IN \(1, 2\)(\n|$)`), v.label);
@@ -212,6 +213,14 @@ db.runWorker = async (op, args, opts = {}) => {
   if (op === 'tool:lv-replace') { const d = JSON.parse(fs.readFileSync(args.input.rowsFile, 'utf8')); assert.ok(args.input.allowed.includes(args.input.table)); opts.onProgress && opts.onProgress(d.rows.length, d.rows.length); return { rows: d.rows.length }; }
   // validação simulada: devolve o que recebeu (coligadas, rmEmpty, skip) para os testes conferirem a ligação com a api
   if (op === 'tool:lv-validate') return args.input.items.map((i) => (i.skip ? { label: i.label, source: i.source, error: i.skip, skipped: true }
+    : i.folha ? (() => {
+      const cols = args.input.coligadas;
+      const b = F.build(i.folha, { zCols: zColsOf(i.folha), rmCols: rmColsOf(i.folha), coligadas: cols, rules: i.rules, rmEmpty: !!i.rmEmpty });
+      const miss = i.rmEmpty ? 3 : 0;
+      return { label: i.label, source: i.source, folha: true, carga: 3, falta: miss, diverge: 0, missing: miss, excluded: 0, dupKeys: 0, rmEmpty: !!i.rmEmpty, scoped: !!cols,
+        keyCols: b.keyCols, compared: b.compared, warnings: b.warnings, notes: b.notes, sql: b.sql.falta, sqlDiverge: b.sql.diverge, files: { falta: null, diverge: null, txt: [] },
+        byColigada: cols ? cols.map((c) => ({ coligada: c, carga: c === cols[0] ? 3 : 0, missing: i.rmEmpty && c === cols[0] ? 3 : 0, falta: i.rmEmpty && c === cols[0] ? 3 : 0, diverge: 0 })) : null };
+    })()
     : { label: i.label, source: i.source, carga: 3, missing: i.rmEmpty ? 3 : 0, file: null, rmEmpty: !!i.rmEmpty, scoped: !!args.input.coligadas,
       sql: i.rmEmpty ? C.allRowsSql(i.source, args.input.coligadas) : args.input.coligadas ? C.scopeValidation(i.sql, i.source, args.input.coligadas) : i.sql,
       byColigada: args.input.coligadas ? args.input.coligadas.map((c) => ({ coligada: c, carga: c === args.input.coligadas[0] ? 3 : 0, missing: i.rmEmpty && c === args.input.coligadas[0] ? 3 : 0 })) : null }));
@@ -245,7 +254,8 @@ test('API: conexão do RM com senha DPAPI (nunca devolvida), registro na lista d
   const st = (await api('GET', `${B}/state`)).json;
   assert.equal(st.rm[0].passwordEnc, undefined);
   const fo = st.systems.find((s) => s.id === 'folha');
-  assert.deepEqual([fo.ready, fo.usesPeriods, fo.complementReady, fo.tables.length], [true, false, false, 14]);
+  assert.deepEqual([fo.ready, fo.usesPeriods, fo.complementReady, fo.tables.length, fo.model.length], [true, false, false, 14, 14]);
+  assert.ok(fo.model.every((t) => t.fields.some((f) => f.key) && !JSON.stringify(t).includes('SELECT')), 'modelo da tela: campos e modos, sem SQL');
   assert.deepEqual([st.systems[0].usesPeriods, st.systems[0].complementReady], [true, true]);
 });
 
@@ -393,7 +403,7 @@ test('RM: a lista de consultas pede só as ZMV.* (leve para o RM.Host) e OutOfMe
 // Sintaxe que só existe no SQL Server: nada disso pode ir ao RM pela Folha nem pela contagem/partes (RM pode ser Oracle).
 const SQLSERVER_ONLY = /COUNT_BIG|\[|\)\s+AS\s+Q\b|CONVERT\(|\bTOP\s|ISNULL\(|GETDATE\(/i;
 
-test('Folha: 14 tabelas do arquivo de origem, coligada filtrada, SQL do RM neutro (SQL Server/Oracle) e datas tratadas na base', () => {
+test('Folha: 14 tabelas, modelo estruturado (chave do RM + campos), coligada filtrada e SQL do RM neutro (SQL Server/Oracle)', () => {
   const s = C.systemOf('folha');
   assert.equal(s.codSistema, 'P');
   assert.deepEqual(s.tables.map((t) => t.table), ['PFDEPEND', 'PFUFERIAS', 'PFUFERIASPER', 'PFUFERIASRECIBO', 'PFUFERIASVERBAS', 'PFHSTSAL', 'PFHSTFCO', 'PFHSTSEC', 'PFHSTSIT', 'PFHSTCSD', 'PFHSTNDP', 'PFHSTAFT', 'PFPERFF', 'PFFINANC']);
@@ -406,13 +416,10 @@ test('Folha: 14 tabelas do arquivo de origem, coligada filtrada, SQL do RM neutr
     const cols = C.outputColumns(sql);
     assert.equal(new Set(cols).size, cols.length, t.table);
     assert.doesNotMatch(sql, SQLSERVER_ONLY, `${t.table}: consulta do RM com sintaxe só de SQL Server`);
-    for (const v of t.validations) {
-      assert.ok(checkReadOnly(v.sql).ok, v.label);
-      assert.equal(C.sourceOf(v.sql), `ZMIGRA_${t.table}`, v.label);
-      assert.ok(!v.sql.includes(`FORMAT(${t.table}.`), `${t.table}: FORMAT direto sobre texto falharia`);
-      assert.doesNotMatch(v.sql, new RegExp(String.raw`CAST\(${t.table}\.\w+ AS DATE\)`), `${t.table}: CAST direto falharia com o fuso da API`);
-      for (const m of v.sql.matchAll(new RegExp(String.raw`CAST\(LEFT\(${t.table}\.(\w+), 10\) AS DATE\)`, 'g'))) assert.ok(cols.includes(m[1]), `${t.table}.${m[1]} usada como data mas não vem do RM`);
-    }
+    assert.deepEqual(cols, t.folha.fields.map((f) => f.rm), `${t.table}: o RM traz exatamente os campos comparados`);
+    assert.deepEqual(t.validations.map((v) => [v.label, v.source, v.folha]), [[t.table, t.folha.source, true]]);
+    assert.deepEqual(t.folha.fields.slice(0, 2).map((f) => [f.rm, f.key]), [['CODCOLIGADA', true], ['CHAPA', true]], `${t.table}: coligada e chapa são chave`);
+    assert.ok(t.folha.fields.filter((f) => f.key).length >= 3, `${t.table}: chave além de coligada/chapa (separa FALTA × DIVERGE)`);
     const col = C.partColumnOf(s, t.table);
     if (col) {
       assert.ok(cols.includes(col), `${t.table}: coluna de divisão ${col}`);
@@ -421,28 +428,98 @@ test('Folha: 14 tabelas do arquivo de origem, coligada filtrada, SQL do RM neutr
       assert.doesNotMatch(C.partSql(sql, col, { kind: 'null' }), SQLSERVER_ONLY);
     } else assert.doesNotMatch(C.statsSql(sql, null), SQLSERVER_ONLY);
   }
-  assert.equal(s.tables.find((t) => t.table === 'PFHSTNDP').validations.length, 0, 'o arquivo de origem não tem validação de PFHSTNDP');
+  const by = (t) => s.tables.find((x) => x.table === t).folha;
+  assert.equal(by('PFHSTNDP').source, 'ZMIGRA_PFHSTNDEP', 'PFHSTNDP agora é validada (carga ZMIGRA_PFHSTNDEP)');
+  assert.deepEqual(by('PFHSTSAL').fields.filter((f) => f.key).map((f) => f.rm), ['CODCOLIGADA', 'CHAPA', 'DTMUDANCA', 'NROSALARIO']);
+  assert.deepEqual(by('PFFINANC').fields.filter((f) => f.key).map((f) => f.rm), ['CODCOLIGADA', 'CHAPA', 'ANOCOMP', 'MESCOMP', 'NROPERIODO', 'CODEVENTO']);
+  assert.deepEqual(by('PFHSTSIT').fields.filter((f) => f.key).map((f) => f.rm), ['CODCOLIGADA', 'CHAPA', 'DATAMUDANCA', 'NOVASITUACAO'], 'mesmo dia, duas situações: o RM soma 1 minuto');
   assert.deepEqual([C.partColumnOf(s, 'PFFINANC'), C.partColumnOf(s, 'PFPERFF'), C.partColumnOf(s, 'PFHSTSAL')], ['ANOCOMP', 'ANOCOMP', null]);
 });
 
-test('Folha: o catálogo é exatamente o que o gerador produz a partir do arquivo de origem', () => {
-  // --check só compara (sem gravar) e ignora CRLF × LF do checkout do Windows
-  const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, '..', 'scripts', 'gera-catalogo-folha.js'), '--check'], { encoding: 'utf8' });
-  assert.equal(r.status, 0, `catalog-folha.js editado à mão ou desatualizado: rode node scripts/gera-catalogo-folha.js\n${r.stdout}${r.stderr}`);
+// colunas como a base devolve (sys.columns): a carga no layout do TXT + CODCOLIGADA; a cópia do RM em NVARCHAR
+const zColsOf = (def, extra = []) => [{ name: 'CODCOLIGADA', type: 'nvarchar' }, ...def.fields.filter((f) => f.rm !== 'CODCOLIGADA').map((f) => ({ name: f.src, type: f.kind === 'int' ? 'int' : 'varchar' })), ...extra];
+const rmColsOf = (def) => def.fields.map((f) => ({ name: f.rm, type: 'nvarchar' }));
+const folhaDef = (t) => C.systemOf('folha').tables.find((x) => x.table === t).folha;
+
+test('Folha: FALTA × DIVERGE montados do modelo — só leitura, chave × valores, vazio = 0 em valores, datas pelo dia', () => {
+  for (const t of C.systemOf('folha').tables) {
+    const b = F.build(t.folha, { zCols: zColsOf(t.folha), rmCols: rmColsOf(t.folha), coligadas: [1, 2] });
+    assert.equal(b.error, undefined, `${t.table}: ${b.error}`);
+    for (const [k, q] of Object.entries(b.sql)) if (q) assert.ok(checkReadOnly(q).ok, `${t.table}.${k}`);
+    assert.match(b.sql.falta, /WHERE NOT EXISTS \(SELECT 1 FROM R WHERE R\.\[LV~K1\] = Z\.\[LV~K1\] AND /, t.table);
+    assert.match(b.sql.carga, /TRY_CAST\(Z0\.\[CODCOLIGADA\] AS INT\) IN \(1, 2\)/);
+    assert.deepEqual(b.keyCols, t.folha.fields.filter((f) => f.key).map((f) => f.rm));
+    assert.equal(b.txt.columns.includes('CODCOLIGADA'), false, 'TXT sem CODCOLIGADA (layout do Hop)');
+    assert.equal(b.txt.pending, null);
+  }
+  const fin = F.build(folhaDef('PFFINANC'), { zCols: zColsOf(folhaDef('PFFINANC')), rmCols: rmColsOf(folhaDef('PFFINANC')), coligadas: [1] });
+  assert.doesNotMatch(fin.sql.diverge, /CROSS APPLY|TOP 1/, 'sem laço por linha: a cópia do RM não tem índice');
+  assert.match(fin.sql.diverge, /G AS \(SELECT DISTINCT [\s\S]*ROW_NUMBER\(\) OVER \(PARTITION BY [\s\S]*WHERE P\.\[LV~N\] = 1 AND P\.\[LV~S\] > 0/, 'melhor linha do RM por combinação, em conjunto');
+  assert.match(fin.sql.diverge, /ABS\(ISNULL\(Z\.\[LV~V\d+\], 0\) - ISNULL\(R\.\[LV~V\d+\], 0\)\) <= 0\.000001/, 'valores: vazio = 0, sem ruído de ponto flutuante');
+  assert.match(fin.sql.diverge, /AS \[RM VALOR\]/, 'valor do RM ao lado');
+  assert.match(fin.sql.falta, /CASE WHEN SUBSTRING\(/, 'data texto: ISO (RM) ou ddmmaaaa (carga) → dia');
+  assert.match(fin.sql.falta, /ORDER BY Z\.\[LV~COL\], Z\.\[CHAPA\], Z\.\[Ano de Competência\]/, 'ordem do pipeline do Hop');
+  // RM sem linhas: toda a carga é FALTA, sem comparar e sem DIVERGE
+  const empty = F.build(folhaDef('PFHSTSAL'), { zCols: zColsOf(folhaDef('PFHSTSAL')), coligadas: [2], rmEmpty: true });
+  assert.doesNotMatch(empty.sql.falta, /NOT EXISTS/); assert.equal(empty.sql.diverge, null);
 });
 
-test('Folha: valor convertido aceita vazio dos dois lados (NULL = NULL); chaves continuam com "="', () => {
-  const { TABLES } = require('../src/tools/load-validator/catalog-folha.js');
-  const sqlOf = (t) => TABLES.find((x) => x.table === t).validations[0].sql;
-  const perff = sqlOf('PFPERFF');
-  for (const c of ['BASEINSS', 'BASEIRRF', 'BASEFGTS']) {
-    assert.ok(perff.includes(`(PFPERFF.${c} = CAST(REPLACE(ZMIGRA_PFPERFF.${c},',','.') AS FLOAT) OR (PFPERFF.${c} IS NULL AND CAST(REPLACE(ZMIGRA_PFPERFF.${c},',','.') AS FLOAT) IS NULL))`), c);
-  }
-  assert.match(perff, /AND PFPERFF\.NROPERIODO = ZMIGRA_PFPERFF\.NROPERIODO\n/, 'chave sem OR');
-  assert.match(sqlOf('PFFINANC'), /PFFINANC\.VALOR IS NULL\)\)/);
-  for (const t of TABLES) for (const v of t.validations) {
-    for (const l of v.sql.split('\n')) if (/ AS FLOAT\)/i.test(l) && /^\s*AND /i.test(l)) assert.match(l, / IS NULL\)\)\s*$/, `${t.table}: ${l}`);
-  }
+test('Folha: colunas tolerantes (acento/caixa), carga sem CODCOLIGADA, cópia antiga do RM e erros claros', () => {
+  const rec = folhaDef('PFUFERIASRECIBO');
+  const z = zColsOf(rec).map((c) => (c.name === 'Valor Líquido do Recibo de Férias' ? { ...c, name: 'Valor Líquido do Recibo de Fêrias' } : c.name === 'CHAPA' ? { ...c, name: 'Chapa' } : c));
+  const b = F.build(rec, { zCols: z, rmCols: rmColsOf(rec), coligadas: [1] });
+  assert.equal(b.error, undefined);
+  assert.ok(b.compared.includes('LIQUIDO'), 'o erro de digitação do layout ("Fêrias") não derruba a validação');
+  assert.ok(b.notes.some((n) => /Fêrias/.test(n)));
+  // carga sem CODCOLIGADA: uma coligada só (literal validado)
+  const sal = folhaDef('PFHSTSAL');
+  const noCol = zColsOf(sal).filter((c) => c.name !== 'CODCOLIGADA');
+  assert.match(F.build(sal, { zCols: noCol, rmCols: rmColsOf(sal), coligadas: [1, 2] }).error, /não tem a coluna CODCOLIGADA: informe UMA coligada/);
+  const one = F.build(sal, { zCols: noCol, rmCols: rmColsOf(sal), coligadas: [5] });
+  assert.match(one.sql.falta, /CAST\(5 AS INT\) AS \[LV~COL\]/);
+  assert.equal(one.txt.columns.length, noCol.length);
+  // cópia do RM sem NROSALARIO (extraída antes desta versão): compara sem ela e avisa
+  const old = F.build(sal, { zCols: zColsOf(sal), rmCols: rmColsOf(sal).filter((c) => c.name !== 'NROSALARIO'), coligadas: [1] });
+  assert.deepEqual(old.keyCols, ['CODCOLIGADA', 'CHAPA', 'DTMUDANCA']);
+  assert.ok(old.warnings.some((w) => /não tem NROSALARIO \(chave\)/.test(w)));
+  assert.match(F.build(sal, { zCols: zColsOf(sal).filter((c) => c.name !== 'Data de mudança (ddmmaaaa hh:mm:ss)'), rmCols: rmColsOf(sal), coligadas: [1] }).error, /não tem a\(s\) coluna\(s\) da chave/);
+  assert.match(F.build(sal, { zCols: zColsOf(sal), rmCols: [], coligadas: [1] }).error, /cópia do RM \(dbo\.PFHSTSAL\) não existe/);
+  assert.match(F.build(sal, { zCols: [], rmCols: rmColsOf(sal), coligadas: [1] }).error, /não existe na base/);
+  // nome de coluna com "]" e aspas não escapa do SQL
+  const evil = F.build(sal, { zCols: [...zColsOf(sal), { name: "x]; DROP TABLE PFHSTSAL --'", type: 'varchar' }], rmCols: rmColsOf(sal), coligadas: [1] });
+  assert.ok(checkReadOnly(evil.sql.falta).ok); assert.ok(evil.sql.falta.includes("[x]]; DROP TABLE PFHSTSAL --']"));
+});
+
+test('Folha: regras por base — modos por campo, tolerância, zeros à esquerda, não comparar e linhas ignoradas; entrada inválida recusada', () => {
+  const tables = C.systemOf('folha').tables;
+  const r = F.cleanRules({ tables: {
+    PFHSTFCO: { fields: { CODFUNCAO: { mode: 'ignorar' }, MOTIVO: { mode: 'exato' } } },
+    PFFINANC: { fields: { VALOR: { mode: 'tolerancia', tol: '0,01' }, CODEVENTO: { mode: 'zeros' } }, exclude: [{ field: 'CODEVENTO', values: '0005, 0041 ,0005' }] },
+    NAOEXISTE: { fields: { X: { mode: 'ignorar' } } } } }, tables);
+  assert.deepEqual(r, { tables: { PFHSTFCO: { fields: { CODFUNCAO: { mode: 'ignorar' } } }, PFFINANC: { fields: { VALOR: { mode: 'tolerancia', tol: 0.01 }, CODEVENTO: { mode: 'zeros' } }, exclude: [{ field: 'CODEVENTO', values: ['0005', '0041'] }] } } }, 'só o que difere do padrão');
+  for (const [bad, re] of [
+    [{ PFHSTFCO: { fields: { DTMUDANCA: { mode: 'ignorar' } } } }, /não se aplica/],
+    [{ PFFINANC: { fields: { CODEVENTO: { mode: 'tolerancia', tol: 1 } } } }, /não se aplica/],
+    [{ PFFINANC: { fields: { VALOR: { mode: 'tolerancia', tol: 'x' } } } }, /tolerância/],
+    [{ PFFINANC: { exclude: [{ field: 'CODEVENTO', values: ["1'); DROP TABLE X --"] }] } }, /inválido para exclusão/],
+    [{ PFFINANC: { exclude: [{ field: 'NAO', values: ['1'] }] } }, /campo de exclusão desconhecido/],
+  ]) assert.throws(() => F.cleanRules({ tables: bad }, tables), re);
+  const fco = F.build(folhaDef('PFHSTFCO'), { zCols: zColsOf(folhaDef('PFHSTFCO')), rmCols: rmColsOf(folhaDef('PFHSTFCO')), coligadas: [1], rules: r });
+  assert.deepEqual(fco.compared, ['MOTIVO'], 'CODFUNCAO não comparado');
+  const fin = F.build(folhaDef('PFFINANC'), { zCols: zColsOf(folhaDef('PFFINANC')), rmCols: rmColsOf(folhaDef('PFFINANC')), coligadas: [1], rules: r });
+  assert.match(fin.sql.diverge, /<= 0\.01\b/);
+  assert.match(fin.sql.falta, /PATINDEX\(N'%\[\^0\]%'/, 'zeros à esquerda ignorados na chave de texto');
+  assert.match(fin.sql.falta, /IS NULL OR [\s\S]* NOT IN \(N'0005', N'0041'\)\)/, 'linhas ignoradas (nulo nunca é ignorado)');
+  assert.ok(checkReadOnly(fin.sql.excluded).ok);
+  assert.deepEqual(F.describeRules(folhaDef('PFFINANC'), r), ['CODEVENTO: ignorar zeros à esquerda', 'VALOR: tolerância 0,01', 'ignora CODEVENTO em 0005, 0041']);
+});
+
+test('Folha: TXT no layout do Hop — Double do Java, aspas só quando precisa, CRLF, nome por coligada', () => {
+  assert.deepEqual(['0', 1, 3304.8, 0.0005, 12345678.9, -2, 1e-7].map(F.javaDouble), ['0.0', '1.0', '3304.8', '5.0E-4', '1.23456789E7', '-2.0', '1.0E-7']);
+  assert.deepEqual(F.txtLine([' 0001 ', 12, 3304.8, null, 'a;b', 'o "x" y'], ['text', 'int', 'double', 'text', 'text', 'text']), { line: '0001;12;3304.8;;"a;b";"o ""x"" y"\r\n', enclosed: 2 });
+  assert.deepEqual(F.txtName('ZMIGRA_PFHSTNDEP', 3), { folder: 'COL_3', file: 'PFHSTNDEP_COL_3.txt' });
+  assert.throws(() => F.txtName('X;DROP', 1), /inválida/);
+  assert.equal(F.txtType('date'), null, 'data sem conversão conferida: TXT fica pendente');
 });
 
 test('API Folha: conferir → executar no sistema P, uma consulta por vez, PFFINANC em partes por ANOCOMP, sem complemento', async (t) => {
@@ -456,7 +533,8 @@ test('API Folha: conferir → executar no sistema P, uma consulta por vez, PFFIN
   const out = fs.mkdtempSync(path.join(tmp, 'saida-'));
   const plan = await conferir({ system: 'folha', rmId, connectionId: conn.id, database: 'BASE_TESTE', coligada: 7, periods: '', tables: ['PFHSTNDP', 'PFFINANC'], outDir: out });
   assert.deepEqual(plan.tables.map((x) => [x.table, x.rmRows, x.parts]), [['PFHSTNDP', 1, 1], ['PFFINANC', 10, 3]]);
-  assert.ok(plan.warnings.some((w) => /PFHSTNDP: o modelo não tem consulta de validação/.test(w)), plan.warnings.join(' | '));
+  assert.ok(!plan.warnings.some((w) => /não tem consulta de validação/.test(w)), plan.warnings.join(' | '));
+  assert.deepEqual(plan.tables.map((x) => x.validations.map((v) => v.source)), [['ZMIGRA_PFHSTNDEP'], ['ZMIGRA_PFFINANC']]);
   assert.ok(fake.urls.every((u) => /\/0\/P\?context=CODCOLIGADA%3D7$/.test(u)), `sistema P e coligada 7: ${fake.urls.join(' ')}`);
   fake.ops.length = 0; fake.sentences.length = 0;
   const go = await api('POST', `${B}/plans/${plan.planId}/execute`, { hash: plan.hash, authorized: true, confirmed: true });
@@ -466,7 +544,9 @@ test('API Folha: conferir → executar no sistema P, uma consulta por vez, PFFIN
   assert.ok(sequentialCycles(fake.ops), `uma consulta por vez (${fake.ops.join(', ')})`);
   assert.deepEqual(fake.sentences.filter((s) => s.includes('FROM PFFINANC')).map((s) => (s.match(/WHERE Q\.ANOCOMP (.*)$/) || [])[1]), ['BETWEEN 2021 AND 2022', 'BETWEEN 2023 AND 2024', 'BETWEEN 2025 AND 2025']);
   assert.equal(fake.consultas.size, 0, 'nada sobrou no RM');
-  assert.deepEqual(job.result.validation.map((v) => v.label), ['PFFINANC'], 'só as tabelas com validação no modelo');
+  assert.deepEqual(job.result.validation.map((v) => [v.label, v.folha]), [['PFHSTNDP', true], ['PFFINANC', true]], 'todas as tabelas da Folha são validadas');
+  const val = sim.calls.find((c) => c.op === 'tool:lv-validate').input;
+  assert.ok(val.items.every((i) => i.folha && i.dir === job.result.dir && !i.sql), 'a Folha vai ao worker como modelo (sem SQL pronto)');
   const comp = await api('POST', `${B}/complement`, { system: 'folha', connectionId: conn.id, database: 'BASE_TESTE', coligada: 7, txtDir: out, outDir: out });
   assert.equal(comp.json.code, 'LV_NO_COMPLEMENT');
 });
@@ -529,17 +609,18 @@ test('API: várias coligadas no RM e na validação; RM vazio nas coligadas = na
   const resumo = fs.readFileSync(path.join(job.result.dir, 'RESUMO.txt'), 'utf8');
   assert.match(resumo, /coligada\(s\) 1, 2, 9/);
   assert.match(resumo, /RM sem linhas nas coligadas: nada desta carga subiu/);
+  assert.match(resumo, /falta 0 · diverge 0/);
   assert.match(resumo, /coligada 1\s+3\s+3\s+0\.0/);
   // SQL para o SSMS: contexto + USE + a consulta exata (com as coligadas); RM sem linhas traz a comparação do modelo comentada
   const fco = job.result.validation.find((v) => v.label === 'PFHSTFCO');
   assert.match(fco.sqlText, /^-- Validação de Carga · PFHSTFCO/);
   assert.match(fco.sqlText, /coligada\(s\) 1, 2, 9/);
   assert.match(fco.sqlText, /RM: dbo\.PFHSTFCO = cópia do RM gravada nesta base por esta execução/);
-  assert.match(fco.sqlText, /USE \[BASE_TESTE\];\r\nGO\r\n\r\nSELECT ZMIGRA_PFHSTFCO\.\*[\s\S]*TRY_CAST\(\[ZMIGRA_PFHSTFCO\]\.\[CODCOLIGADA\] AS INT\) IN \(1, 2, 9\)\r?\nGO/);
+  assert.match(fco.sqlText, /USE \[BASE_TESTE\];\r\nGO\r\n\r\n-- FALTA[^\n]*\r\nWITH Z AS \([\s\S]*TRY_CAST\(Z0\.\[CODCOLIGADA\] AS INT\) IN \(1, 2, 9\)[\s\S]*\r\nGO\r\n\r\n-- DIVERGE[\s\S]*CAMPOS DIVERGENTES[\s\S]*\r\nGO/);
+  assert.match(fco.sqlText, /-- Chave: CODCOLIGADA \+ CHAPA \+ DTMUDANCA · comparados: MOTIVO, CODFUNCAO/);
   const sal = job.result.validation.find((v) => v.label === 'PFHSTSAL');
-  assert.match(sal.sqlText, /lista TODA a carga delas/);
-  assert.match(sal.sqlText, /SELECT \[ZMIGRA_PFHSTSAL\]\.\* FROM \[ZMIGRA_PFHSTSAL\]/);
-  assert.match(sal.sqlText, /-- Comparação do modelo[\s\S]*-- LEFT JOIN PFHSTSAL/);
+  assert.match(sal.sqlText, /toda a carga delas é FALTA/);
+  assert.doesNotMatch(sal.sqlText, /NOT EXISTS|-- DIVERGE/);
   const arq = fs.readFileSync(path.join(job.result.dir, 'CONSULTAS_VALIDACAO.sql'), 'utf8');
   assert.ok(arq.includes('-- Validação de Carga · PFHSTSAL') && arq.includes('-- Validação de Carga · PFHSTFCO'), 'arquivo com todas as consultas');
   // erro no RM numa tabela: ela NÃO é validada (a cópia na base seria de outra hora)
@@ -568,7 +649,7 @@ test('API: RM sem linhas e sem cópia anterior não é erro (nada a gravar; vali
   assert.deepEqual(job.result.extraction.map((e) => [e.table, e.state]), [['PFHSTSAL', 'empty'], ['PFHSTNDP', 'empty']], 'ordem do modelo');
   assert.match(job.result.extraction.find((e) => e.table === 'PFHSTNDP').status, /RM SEM LINHAS.*nenhuma cópia foi criada/);
   assert.equal(sim.calls.filter((x) => x.op === 'tool:lv-replace').length, 0, 'nada foi gravado na base');
-  assert.deepEqual(job.result.validation.map((v) => [v.label, v.rmEmpty]), [['PFHSTSAL', true]], 'PFHSTNDP não tem validação; PFHSTSAL = nada subiu');
+  assert.deepEqual(job.result.validation.map((v) => [v.label, v.rmEmpty]), [['PFHSTSAL', true], ['PFHSTNDP', true]], 'RM sem linhas: toda a carga das duas é FALTA');
   const gi = path.join(out, 'ValidacaoCarga', '.gitignore');
   assert.ok(fs.existsSync(gi)); assert.match(fs.readFileSync(gi, 'utf8'), /^\*$/m, 'ignora tudo: dados do cliente nunca vão para um commit');
 });

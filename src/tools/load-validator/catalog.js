@@ -20,7 +20,8 @@ const EDU_PARTS = {
 // Uma competência (ano) maior que o limite não se divide mais: a conferência avisa.
 const FOLHA_PARTS = { PFFINANC: 'ANOCOMP', PFPERFF: 'ANOCOMP' };
 
-// Sistemas da ferramenta. Folha = sistema P do RM (Folha de Pagamento), sem complemento (não há chaves de TXT da Folha).
+// Sistemas da ferramenta. Folha = sistema P do RM (Folha de Pagamento): comparação estruturada (folha.js, FALTA × DIVERGE); o
+// complemento sai da própria validação (linhas FALTA no layout do TXT do Hop), não do "Gerar complemento" com TXT + chaves.
 const SYSTEMS = {
   educacional: { id: 'educacional', name: 'Educacional', codSistema: 'S', tables: EDU.TABLES, complement: EDU.COMPLEMENT, ready: true, parts: EDU_PARTS },
   folha: { id: 'folha', name: 'Folha', codSistema: 'P', tables: FOLHA.TABLES, complement: FOLHA.COMPLEMENT, ready: true, parts: FOLHA_PARTS },
@@ -184,8 +185,9 @@ function pickTables(system, names) {
   return out;
 }
 
-// Origem (tabela da carga) de uma consulta de validação: o primeiro FROM.
+// Origem (tabela da carga) de uma consulta de validação: o primeiro FROM. srcOf: a da validação estruturada (Folha) ou a do SQL.
 const sourceOf = (sql) => (String(sql).match(/\bFROM\s+\[?(\w+)\]?/i) || [])[1] || null;
+const srcOf = (v) => (v && v.source) || sourceOf(v && v.sql);
 
 // ---------- Coligadas na validação (roda NA BASE DE MIGRAÇÃO, SQL Server) ----------
 // A carga (ZMIGRA_*) pode ter várias coligadas num arquivo só: a validação conta só as coligadas escolhidas.
@@ -280,5 +282,5 @@ function computeComplement(def, txtBuf, rmRows, coligada) {
   return { inRm: rm.size, txtLines: lines.length, toLoad: missing.length, onlyRm, dupRm, dupTxt, warnings, content };
 }
 
-module.exports = { SYSTEMS, PREFIX, MARKER, CODE_RE, TABLE_RE, consultaCode, cleanParams, renderRm, checkSelect, systemOf, pickTables, sourceOf, norm, splitTxt, keyOf, computeComplement, crc32,
+module.exports = { SYSTEMS, PREFIX, MARKER, CODE_RE, TABLE_RE, consultaCode, cleanParams, renderRm, checkSelect, systemOf, pickTables, sourceOf, srcOf, norm, splitTxt, keyOf, computeComplement, crc32,
   LIMITS, outputColumns, partColumnOf, statsSql, planParts, partSql, partLabel, cleanColigadas, coligadaFilter, coligadaWhere, scopeValidation, allRowsSql };

@@ -86,10 +86,13 @@
   const MODE_TXT = { exato: 'Exato', tolerancia: 'Tolerância', zeros: 'Sem zeros à esquerda', ignorar: 'Não comparar' };
   // Modos por tipo (mesma regra de folha.modesFor; o servidor valida de novo) — usados nos campos a mais, que só existem na regra.
   const MODES_OF = { num: ['exato', 'tolerancia', 'ignorar'], text: ['exato', 'zeros', 'ignorar'], int: ['exato', 'ignorar'], date: ['exato', 'ignorar'] };
+  const SCOPE_F = { RECCREATEDBY: 'criado por', RECMODIFIEDBY: 'alterado por', RECCREATEDON: 'criado em', RECMODIFIEDON: 'alterado em' };
+  const SCOPE_USER = { em: 'é um destes', nao: 'não é nenhum destes', prefixo: 'começa com' };
+  const SCOPE_DATE = { ate: 'até o dia', desde: 'a partir do dia' };
   const KIND_TXT = { text: 'texto', num: 'número', int: 'inteiro', date: 'data' };
   // SQL que rege a comparação de uma tabela (com as regras da tela, mesmo não salvas): só monta e mostra; nada executa.
-  async function showFolhaSql(table, ctx, work) {
-    const r = await api('POST', `${BASE}/folha/sql`, { ...ctx, table, rules: { tables: work } });
+  async function showFolhaSql(table, ctx, work, scope) {
+    const r = await api('POST', `${BASE}/folha/sql`, { ...ctx, table, rules: { tables: work, scope } });
     const pre = h('pre', { class: 'code lv-sqlview' }, r.text);
     const info = [...(r.warnings || []).map((w) => h('li', { class: 'lv-warn-n' }, w)), ...(r.notes || []).map((n) => h('li', { class: 'muted' }, n))];
     const copy = h('button', { class: 'btn primary', type: 'button', onclick: () => navigator.clipboard.writeText(r.text).then(() => toast(`SQL de ${table} copiado: cole no SSMS.`, 'ok'), fail) }, 'Copiar SQL');
@@ -104,7 +107,7 @@
     const count = h('span', { class: 'lv-count' });
     const host = h('div', { class: 'lv-rules-body' });
     let rules = { tables: {} }; let loadedFor = null;
-    const setCount = () => { const n = Object.keys(rules.tables || {}).length; count.textContent = n ? `${n} tabela(s) ajustada(s)` : 'padrão'; count.classList.toggle('on', n > 0); };
+    const setCount = () => { const n = Object.keys(rules.tables || {}).length; const sc = (rules.scope || []).length; count.textContent = [sc ? 'escopo ligado' : null, n ? `${n} tabela(s) ajustada(s)` : null].filter(Boolean).join(' · ') || 'padrão'; count.classList.toggle('on', n + sc > 0); };
     async function load(force) {
       const db = dbOf();
       if (!db) { rules = { tables: {} }; loadedFor = null; setCount(); host.replaceChildren(h('p', { class: 'muted small' }, 'Informe o banco da base de migração (passo 1): as regras valem por base.')); return; }
@@ -114,6 +117,35 @@
     }
     function draw() {
       const work = JSON.parse(JSON.stringify(rules.tables || {}));
+      const scope = JSON.parse(JSON.stringify(rules.scope || []));
+      // Escopo da migração: quais linhas do RM são da migração. Monta a condição por escolhas (nunca SQL da tela).
+      const scHost = h('div', { class: 'lv-scope' });
+      const drawScope = () => {
+        const prev = h('div', { class: 'lv-scope-prev small' });
+        const list = (c) => (Array.isArray(c.values) ? c.values : String(c.values || '').split(/[,;\n]+/)).map((v) => String(v).trim()).filter(Boolean);
+        const sync = () => {
+          const ok = scope.filter((c) => list(c).length);
+          prev.replaceChildren(...(ok.length ? ['É da migração: ', h('span', { class: 'mono' }, ok.map((c) => {
+            const v = list(c); const s = (x) => `'${x}'`;
+            return c.op === 'prefixo' ? `(${v.map((x) => `${c.field} LIKE '${x}%'`).join(' OR ')})` : c.op === 'ate' ? `${c.field} <= ${s(v[0])}` : c.op === 'desde' ? `${c.field} >= ${s(v[0])}` : `${c.field} ${c.op === 'nao' ? 'NOT IN' : 'IN'} (${v.map(s).join(', ')})`;
+          }).join(' AND ')), '. O resto é do cliente.'] : ['Sem escopo: toda diferença conta como da migração.']));
+        };
+        const rowsOf = scope.map((c, i) => {
+          const isDate = /ON$/.test(c.field);
+          const fsel = h('select', null, Object.entries(SCOPE_F).map(([k, v]) => h('option', { value: k, selected: k === c.field }, `${k} (${v})`)));
+          const osel = h('select', null, Object.entries(isDate ? SCOPE_DATE : SCOPE_USER).map(([k, v]) => h('option', { value: k, selected: k === c.op }, v)));
+          const vals = h('input', { type: 'text', value: Array.isArray(c.values) ? c.values.join(', ') : (c.values || ''), placeholder: isDate ? 'dd/mm/aaaa' : 'usuário do RM (vários: separe por vírgula)' });
+          fsel.onchange = () => { const was = isDate; c.field = fsel.value; if (/ON$/.test(c.field) !== was) { c.op = was ? 'em' : 'ate'; c.values = ''; } drawScope(); };
+          osel.onchange = () => { c.op = osel.value; sync(); }; vals.oninput = () => { c.values = vals.value; sync(); };
+          return h('div', { class: 'lv-excl-row' }, h('span', { class: 'small muted' }, i ? 'e' : 'Linha do RM com'), fsel, osel, vals,
+            h('button', { class: 'lv-link', type: 'button', onclick: () => { scope.splice(i, 1); drawScope(); } }, 'remover'));
+        });
+        sync();
+        scHost.replaceChildren(...[h('div', { class: 'lv-rule-head' }, h('span', { class: 'lv-strong' }, 'Escopo da migração'), h('span', { class: 'muted small' }, 'separa o que o cliente lançou no RM depois da carga')),
+          ...rowsOf, scope.length < 4 ? h('button', { class: 'lv-link', type: 'button', onclick: () => { scope.push({ field: 'RECCREATEDBY', op: 'em', values: '' }); drawScope(); } }, scope.length ? '+ condição…' : '+ definir quem fez a migração…') : null, prev,
+          scope.length ? h('p', { class: 'muted small' }, 'Diferença em linha de outro usuário, e falta de quem tem lançamento de outro usuário no mesmo mês, viram “Do cliente”: aparecem à parte e não entram na % nem no TXT. Linha sem usuário gravado continua contando. Ao ligar o escopo ou usar um campo novo, extraia do RM de novo; trocar só o valor não exige nova extração. Salve as regras antes de validar.') : null].filter(Boolean));
+      };
+      drawScope();
       const list = sys.model.map((t) => {
         const tr = work[t.table] || (work[t.table] = {});
         const keys = t.fields.filter((f) => f.key);
@@ -184,7 +216,7 @@
         const sqlBtn = h('button', { class: 'lv-link', type: 'button', title: 'Mostra o SQL desta comparação (consulta no RM, FALTA e DIVERGE) com as regras da tela', onclick: (e) => busy(e.currentTarget, () => {
           const ctx = ctxOf();
           if (!ctx.connectionId) throw new Error('Escolha a conexão da base de migração (passo 1).');
-          return showFolhaSql(t.table, { ...ctx, database: dbOf() }, work);
+          return showFolhaSql(t.table, { ...ctx, database: dbOf() }, work, scope);
         }, '…') }, 'Ver SQL');
         drawFields(); drawEx();
         return h('div', { class: 'lv-rule' },
@@ -192,17 +224,17 @@
           fieldsHost, addHost, exHost);
       });
       const save = h('button', { class: 'btn primary sm', type: 'button' }, 'Salvar regras');
-      save.onclick = () => busy(save, async () => { const r = await api('PUT', `${BASE}/folha/rules`, { database: dbOf(), rules: { tables: work } }); rules = r.rules; setCount(); draw(); toast('Regras salvas para esta base.', 'ok'); });
+      save.onclick = () => busy(save, async () => { const r = await api('PUT', `${BASE}/folha/rules`, { database: dbOf(), rules: { tables: work, scope } }); rules = r.rules; setCount(); draw(); toast('Regras salvas para esta base.', 'ok'); });
       const reset = h('button', { class: 'btn ghost sm', type: 'button' }, 'Voltar ao padrão');
       reset.onclick = () => busy(reset, async () => {
-        if (!(await confirmDialog({ title: 'Voltar ao padrão', message: `Apagar os ajustes de comparação da base ${dbOf()}? A comparação volta a ser a do modelo.`, okText: 'Voltar ao padrão' }))) return;
+        if (!(await confirmDialog({ title: 'Voltar ao padrão', message: `Apagar os ajustes de comparação e o escopo da base ${dbOf()}? A comparação volta a ser a do modelo.`, okText: 'Voltar ao padrão' }))) return;
         const r = await api('PUT', `${BASE}/folha/rules`, { database: dbOf(), rules: { tables: {} } }); rules = r.rules; setCount(); draw();
       });
       host.replaceChildren(h('p', { class: 'muted small' }, 'Valem para a base ', h('b', null, dbOf()), '. A chave (PK do RM) é sempre comparada e separa FALTA (vai no TXT complementar) de DIVERGE (existe no RM com outro valor). Datas comparam o dia; em valores, vazio conta como 0.'),
-        h('div', { class: 'lv-rules-list' }, list), h('div', { class: 'inline' }, save, reset));
+        scHost, h('div', { class: 'lv-rules-list' }, list), h('div', { class: 'inline' }, save, reset));
     }
     const el = h('details', { class: 'lv-rules', ontoggle: (e) => { if (e.currentTarget.open) load().catch(fail); } },
-      h('summary', null, h('b', null, 'Regras de comparação'), count, h('span', { class: 'muted small' }, 'o que comparar em cada tabela, tolerâncias e linhas a ignorar')), host);
+      h('summary', null, h('b', null, 'Regras de comparação'), count, h('span', { class: 'muted small' }, 'quem fez a migração, o que comparar em cada tabela, tolerâncias e linhas a ignorar')), host);
     load().catch(() => {});
     return { el, reload: () => load(true).catch(() => {}) };
   }
@@ -371,7 +403,8 @@
       const ext = res.extraction || []; const val = res.validation || [];
       const done = val.filter((v) => !v.error);
       const carga = done.reduce((s, v) => s + (v.carga || 0), 0); const miss = done.reduce((s, v) => s + (v.missing || 0), 0);
-      const p = pctOf(carga, miss);
+      const scoped = done.some((v) => v.cliente !== undefined); const cli = done.reduce((s, v) => s + (v.cliente || 0), 0);
+      const p = pctOf(carga - cli, miss);
       const count = (st) => ext.filter((e) => extState(e) === st).length;
       const card = (label, value, sub, cls) => h('div', { class: `lv-kpi ${cls || ''}` }, h('span', { class: 'lv-kpi-label' }, label), h('span', { class: 'lv-kpi-value' }, value), sub ? h('span', { class: 'lv-kpi-sub' }, sub) : null);
       const cards = [];
@@ -382,7 +415,8 @@
         cards.push(card('Carga comparada', N(carga), `${done.length} de ${val.length} validação(ões)`));
         cards.push(card('Falta no RM', N(fa), fa ? 'vai no TXT complementar' : 'nenhuma chave faltando', fa ? 'bad' : 'ok'));
         cards.push(card('Diverge', N(dv), dv ? 'no RM com outro valor: conferir' : 'nenhum valor diferente', dv ? 'warn' : 'ok'));
-        cards.push(h('div', { class: `lv-kpi ${tone(p)}` }, h('span', { class: 'lv-kpi-label' }, 'No RM'), h('span', { class: 'lv-kpi-value' }, fmtPct(p)), meter(p)));
+        if (scoped) cards.push(card('Do cliente', N(cli), cli ? 'fora da % e do TXT' : 'nenhuma diferença do cliente'));
+        cards.push(h('div', { class: `lv-kpi ${tone(p)}` }, h('span', { class: 'lv-kpi-label' }, scoped ? 'Migração no RM' : 'No RM'), h('span', { class: 'lv-kpi-value' }, fmtPct(p)), meter(p)));
       } else if (val.length) {
         cards.push(card('Carga comparada', N(carga), `${done.length} de ${val.length} validação(ões)`));
         cards.push(card('Não subiu', N(miss), miss ? 'linhas da carga fora do RM' : 'tudo da carga está no RM', miss ? 'bad' : 'ok'));
@@ -399,7 +433,7 @@
     const srcLine = (v) => (v.source && v.source !== `ZMIGRA_${v.label}` ? h('div', { class: 'lv-sub' }, 'carga: ', h('span', { class: 'mono' }, v.source)) : null);
     function validationBlock(val) {
       LV.vfilter = LV.vfilter || 'all'; LV.vopen = LV.vopen || new Set();
-      const f = LV.vfilter;
+      const f = LV.vfilter; const scoped = val.some((v) => v.cliente !== undefined);
       const chips = h('div', { class: 'lv-chips', role: 'tablist' }, VFILTERS.map(([id, name]) => {
         const n = val.filter((v) => vMatch(v, id)).length;
         return h('button', { class: `lv-chip${f === id ? ' on' : ''}`, onclick: () => { LV.vfilter = id; drawJob(); } }, name, h('span', { class: 'lv-chip-n' }, String(n)));
@@ -410,7 +444,7 @@
           rows.push(h('tr', { class: 'lv-row-skip' }, h('td', null, h('span', { class: 'mono lv-strong' }, v.label), srcLine(v)), h('td', { colspan: 4 }, pill(v.skipped ? 'soon' : 'overdue', v.skipped ? 'Não validada' : 'Erro'), h('div', { class: 'lv-sub' }, v.error))));
           continue;
         }
-        if (v.folha) { rows.push(...folhaRow(v)); continue; }
+        if (v.folha) { rows.push(...folhaRow(v, scoped)); continue; }
         const p = pctOf(v.carga, v.missing);
         const byC = (v.byColigada || []).filter(Boolean);
         const multi = byC.length > 1; const key = v.label; const open = LV.vopen.has(key);
@@ -440,13 +474,14 @@
         h('div', { class: 'lv-block-head' }, h('h3', null, 'Validação: carga × RM'), chips, zipBtn),
         rows.length ? h('div', { class: 'lv-tablewrap' }, h('table', { class: 'lv-table' },
           h('thead', null, h('tr', null, h('th', null, 'Tabela'), h('th', { class: 'num' }, 'Carga'), h('th', { class: 'num' }, 'No RM'),
-            ...(isF ? [h('th', { class: 'num', title: 'Chave não existe no RM: vai no TXT complementar' }, 'Falta'), h('th', { class: 'num', title: 'Chave existe no RM com outro valor: conferir (CSV)' }, 'Diverge')] : [h('th', { class: 'num' }, 'Não subiu')]),
-            h('th', { class: 'lv-col-meter' }, '% no RM'), isF ? h('th', null, 'Baixar') : null)),
+            ...(isF ? [h('th', { class: 'num', title: 'Chave não existe no RM: vai no TXT complementar' }, 'Falta'), h('th', { class: 'num', title: 'Chave existe no RM com outro valor: conferir (CSV)' }, 'Diverge'), ...(scoped ? [h('th', { class: 'num', title: 'Diferença explicada por lançamento do cliente no RM: fora da % e do TXT' }, 'Do cliente')] : [])] : [h('th', { class: 'num' }, 'Não subiu')]),
+            h('th', { class: 'lv-col-meter', title: scoped ? 'Sobre a carga sem as linhas do cliente' : null }, '% no RM'), isF ? h('th', null, 'Baixar') : null)),
           h('tbody', null, rows))) : h('p', { class: 'muted' }, 'Nenhuma validação neste filtro.'));
     }
     // Linha da Folha: Falta (TXT) e Diverge (CSV) separados; avisos e regras num selo discreto; coligadas recolhidas.
-    function folhaRow(v) {
-      const p = pctOf(v.carga, v.missing);
+    function folhaRow(v, scoped) {
+      const cell = (x) => (scoped ? [h('td', { class: 'num', title: x.clienteFalta !== undefined ? `${N(x.clienteFalta)} falta(s) e ${N(x.clienteDiverge)} divergência(s) explicadas por lançamento do cliente` : null }, x.cliente === undefined ? '—' : h('span', { class: 'muted' }, N(x.cliente)))] : []);
+      const p = pctOf(v.carga - (v.cliente || 0), v.missing);
       const byC = (v.byColigada || []).filter(Boolean);
       const multi = byC.length > 1; const key = v.label; const open = LV.vopen.has(key);
       const jobId = LV.job && LV.job.id; const dl = v.dl || {};
@@ -464,6 +499,7 @@
         txtPick,
         ...(txts.length === 1 ? txts.map((t) => h('button', { class: 'btn ghost sm', title: `TXT complementar da coligada ${t.coligada}: ${N(t.rows)} linha(s) FALTA no layout do Hop`, onclick: get(t.i, `${v.label}_COL_${t.coligada}.txt`) }, 'TXT')) : []),
         dl.diverge !== null && dl.diverge !== undefined ? h('button', { class: 'btn ghost sm', title: 'Linhas DIVERGE: carga + campos divergentes + valor do RM (CSV)', onclick: get(dl.diverge, `DIVERGE_${v.label}.csv`) }, 'Diverge') : null,
+        dl.cliente !== null && dl.cliente !== undefined ? h('button', { class: 'btn ghost sm', title: 'Diferenças explicadas por lançamento do cliente no RM, com o motivo e o usuário (CSV)', onclick: get(dl.cliente, `DO_CLIENTE_${v.label}.csv`) }, 'Cliente') : null,
       ].filter(Boolean);
       const info = [...(v.warnings || []), ...(v.notes || [])];
       const toggle = multi ? h('button', { class: 'lv-toggle', 'aria-expanded': String(open), onclick: () => { if (open) LV.vopen.delete(key); else LV.vopen.add(key); drawJob(); } }, `${open ? '▾' : '▸'} ${byC.length} coligadas`) : null;
@@ -475,18 +511,20 @@
             info.length ? h('span', { class: 'lv-tag warn', title: info.join('\n') }, `⚠ ${info.length}`) : null) : null,
           toggle || v.sqlText ? h('div', { class: 'lv-row-acts' }, toggle,
             v.sqlText ? h('button', { class: 'lv-toggle', title: 'Copia as consultas FALTA e DIVERGE desta execução (USE do banco + coligadas + regras), para rodar no SSMS', onclick: () => copyText(v.sqlText, `SQL de ${v.label} copiado: cole no SSMS.`) }, '⧉ Copiar SQL') : null) : null),
-        h('td', { class: 'num' }, N(v.carga)), h('td', { class: 'num' }, N((v.carga || 0) - (v.missing || 0))),
+        h('td', { class: 'num' }, N(v.carga)), h('td', { class: 'num' }, N((v.carga || 0) - (v.missing || 0) - (v.cliente || 0))),
         h('td', { class: 'num' }, v.falta ? h('span', { class: 'lv-bad-n' }, N(v.falta)) : '0'),
         h('td', { class: 'num' }, v.diverge ? h('span', { class: 'lv-warn-n' }, N(v.diverge)) : '0'),
+        ...cell(v),
         h('td', null, meter(p)),
         h('td', { class: 'lv-dl' }, btns.length ? btns : h('span', { class: 'muted' }, '—')))];
       if (multi && open) for (const b of byC) {
-        const bp = pctOf(b.carga, b.missing);
+        const bp = pctOf(b.carga - (b.cliente || 0), b.missing);
         out.push(h('tr', { class: `lv-row-sub${b.carga ? '' : ' off'}` },
           h('td', null, `coligada ${b.coligada}`, b.carga ? null : h('span', { class: 'lv-sub' }, ' · sem carga')),
-          h('td', { class: 'num' }, N(b.carga)), h('td', { class: 'num' }, N(b.carga - b.missing)),
+          h('td', { class: 'num' }, N(b.carga)), h('td', { class: 'num' }, N(b.carga - b.missing - (b.cliente || 0))),
           h('td', { class: 'num' }, b.falta ? h('span', { class: 'lv-bad-n' }, N(b.falta)) : '0'),
           h('td', { class: 'num' }, b.diverge ? h('span', { class: 'lv-warn-n' }, N(b.diverge)) : '0'),
+          ...cell(b),
           h('td', null, b.carga ? meter(bp) : h('span', { class: 'muted' }, '—')), h('td')));
       }
       return out;

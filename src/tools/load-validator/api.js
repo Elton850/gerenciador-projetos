@@ -98,13 +98,17 @@ function mount(app, deps, base) {
     if (!key) throw httpError(400, 'Informe o banco da base de migração: as regras valem por base.', { code: 'LV_RULES_NO_DB' });
     let rules; try { rules = F.cleanRules(b.rules, C.systemOf('folha').tables); } catch (e) { throw httpError(400, e.message, { code: e.code || 'LV_RULES_INVALID' }); }
     const s = state();
-    if (Object.keys(rules.tables).length) s.folhaRules[key] = { ...rules, updatedAt: new Date().toISOString() }; else delete s.folhaRules[key];
+    if (Object.keys(rules.tables).length || F.scopeOf(rules).length) s.folhaRules[key] = { ...rules, updatedAt: new Date().toISOString() }; else delete s.folhaRules[key];
     store.save();
-    audit.log({ action: 'lv-regras-folha', by: whoAmI(), database: key, tabelas: Object.keys(rules.tables).join(', ') || 'padrão do modelo' });
+    audit.log({ action: 'lv-regras-folha', by: whoAmI(), database: key, tabelas: Object.keys(rules.tables).join(', ') || 'padrão do modelo', escopo: F.describeScope(rules) || 'sem escopo' });
     res.json({ database: key, rules: folhaRulesOf(key) });
   });
-  // Consulta do RM com os campos a mais da base (Folha); demais sistemas: a do modelo.
-  const rmDefOf = (d, database, rules = null) => (d.folha ? { ...d, rmSql: F.rmSqlOf(d.table, F.withExtra(d.folha, rules || folhaRulesOf(database)).fields) } : d);
+  // Consulta do RM com os campos a mais e as colunas do escopo da base (Folha); demais sistemas: a do modelo.
+  const rmDefOf = (d, database, rules = null) => {
+    if (!d.folha) return d;
+    const r = rules || folhaRulesOf(database);
+    return { ...d, rmSql: F.rmSqlOf(d.table, F.withExtra(d.folha, r).fields, F.scopeCols(r)) };
+  };
   const folhaDefOf = (table) => {
     const d = C.systemOf('folha').tables.find((t) => t.table === str(table, 64));
     if (!d) throw httpError(400, 'Tabela da Folha desconhecida.');
@@ -151,13 +155,13 @@ function mount(app, deps, base) {
     const zCols = cols[d.folha.source] || [];
     const eff = F.withExtra(d.folha, rules);
     const rmCopy = (cols[d.table] || []).length > 0;
-    const rmCols = rmCopy ? cols[d.table] : eff.fields.map((f) => ({ name: f.rm, type: 'nvarchar' })); // a ferramenta grava tudo como texto
+    const rmCols = rmCopy ? cols[d.table] : [...new Set([...eff.fields.map((f) => f.rm), ...F.scopeCols(rules)])].map((name) => ({ name, type: 'nvarchar' })); // a ferramenta grava tudo como texto
     const bl = F.build(d.folha, { zCols, rmCols, coligadas, rules });
     if (bl.error) throw httpError(400, bl.error);
     let rmSql;
     try { rmSql = C.renderRm(rmDefOf(d, info.database, rules), { coligadas: coligadas && coligadas.length ? coligadas : [1] }); } catch (e) { throw httpError(400, e.message); }
     const head = [`-- ${d.table} (${d.title}) · carga ${d.folha.source} · base ${info.database}`, `-- chave: ${bl.keyCols.join(' + ')}`,
-      `-- regras: ${F.describeRules(d.folha, rules).join('; ') || 'padrão do modelo'}`, ...(rmCopy ? [] : ['-- a cópia do RM ainda não existe nesta base: colunas supostas como texto (como a ferramenta grava)'])].join('\n');
+      `-- regras: ${F.describeRules(d.folha, rules).join('; ') || 'padrão do modelo'}`, ...(F.scopeOf(rules).length ? [`-- escopo: é da migração a linha do RM com ${F.describeScope(rules)}${bl.owner ? '; LV~C = 1 marca a linha do cliente' : ' (NÃO aplicado: ver avisos)'}`] : []), ...(rmCopy ? [] : ['-- a cópia do RM ainda não existe nesta base: colunas supostas como texto (como a ferramenta grava)'])].join('\n');
     res.json({ table: d.table, coligadas, rmCopy, keyCols: bl.keyCols, compared: bl.compared, warnings: bl.warnings, notes: bl.notes, rules: F.describeRules(d.folha, rules),
       sql: { rm: rmSql, carga: bl.sql.carga, falta: bl.sql.falta, diverge: bl.sql.diverge }, text: [head, '', `-- 1. Consulta no RM (extração${coligadas ? '' : '; coligada de exemplo: 1'})`, rmSql, '', '-- 2. FALTA (chave não existe no RM → TXT complementar)', bl.sql.falta, '', '-- 3. DIVERGE (chave existe com outro valor → DIVERGE_*.csv)', bl.sql.diverge || '-- (sem campos de valor comparados)'].join('\n') });
   });
@@ -318,7 +322,8 @@ function mount(app, deps, base) {
       // Folha: duas consultas — FALTA (vira o TXT complementar) e DIVERGE (chave no RM com outro valor, para conferir)
       const F2 = [H[0], H[1], H[2],
         v.rmEmpty ? `-- O RM não tinha linhas de ${rmTable} nessas coligadas: toda a carga delas é FALTA.` : `-- Chave: ${(v.keyCols || []).join(' + ')} · comparados: ${(v.compared || []).join(', ') || '(nenhum)'}`,
-        (v.rules || []).length ? `-- Regras desta base: ${v.rules.join(' · ')}` : '-- Regras desta base: padrão do modelo'];
+        (v.rules || []).length ? `-- Regras desta base: ${v.rules.join(' · ')}` : '-- Regras desta base: padrão do modelo',
+        ...(v.scope ? [`-- Escopo: é da migração a linha do RM com ${v.scope}. LV~C = 1 → do cliente (fora de FALTA/DIVERGE e do TXT).`] : [])];
       const body = [...use, '-- FALTA: a chave não existe no RM (= linhas do TXT complementar; a última coluna é a coligada)', String(v.sql).trim(), 'GO'];
       if (v.sqlDiverge) body.push('', '-- DIVERGE: a chave existe no RM com outro valor (CAMPOS DIVERGENTES + valor do RM ao lado)', String(v.sqlDiverge).trim(), 'GO');
       return `${[...F2, '', ...body].join('\r\n')}\r\n`;
@@ -342,9 +347,9 @@ function mount(app, deps, base) {
     const r = await worker(conn, 'lv-validate', { items, coligadas }, { onProgress: (done, total, inf) => { job.current = `Validando ${inf && inf.table ? inf.table : ''} (${done}/${total})`; job.updatedAt = Date.now(); } });
     for (const v of r) {
       if (v.error) job.say(`[${v.label}] validação: ${v.skipped ? '' : 'ERRO '}${v.error}`);
-      else if (v.folha) job.say(`[${v.label}] carga ${v.carga} · falta ${v.falta} · diverge ${v.diverge}${v.excluded ? ` · ${v.excluded} ignorada(s) pelas regras` : ''}${v.warnings.length ? ` · ATENÇÃO: ${v.warnings.join('; ')}` : ''}`);
+      else if (v.folha) job.say(`[${v.label}] carga ${v.carga} · falta ${v.falta} · diverge ${v.diverge}${v.cliente ? ` · do cliente ${v.cliente}` : ''}${v.excluded ? ` · ${v.excluded} ignorada(s) pelas regras` : ''}${v.warnings.length ? ` · ATENÇÃO: ${v.warnings.join('; ')}` : ''}`);
       else job.say(`[${v.label}] carga ${v.carga} · não subiu ${v.missing}${v.byColigada ? ` · ${v.byColigada.map((b) => `col. ${b.coligada}: ${b.missing}/${b.carga}`).join(' · ')}` : ''}`);
-      if (v.folha && !v.error) { const d = defs.find((x) => x.table === v.label); v.rules = d ? F.describeRules(d.folha, rules) : []; }
+      if (v.folha && !v.error) { const d = defs.find((x) => x.table === v.label); v.rules = d ? F.describeRules(d.folha, rules) : []; if (v.cliente !== undefined) v.scope = F.describeScope(rules); }
     }
     // SQL para o SSMS (tela: "Copiar SQL"; pasta: CONSULTAS_VALIDACAO.sql). Só das validações que rodaram.
     if (target) {
@@ -375,12 +380,14 @@ function mount(app, deps, base) {
       const folha = validation.filter((v) => v.folha && !v.error);
       if (folha.length) {
         L.push(`  ${'(Folha: NÃO SUBIU = FALTA + DIVERGE. FALTA = chave não existe no RM → TXT complementar; DIVERGE = chave existe com outro valor → DIVERGE_*.csv)'}`);
+        const sc = folha.find((v) => v.scope);
+        if (sc) L.push(`  (Escopo: é da migração a linha do RM com ${sc.scope}. DO CLIENTE = diferença de linha lançada por outro usuário; não entra na % nem no TXT → DO_CLIENTE_*.csv)`);
       }
       for (const v of validation) {
         if (v.error) { L.push(`  ${v.label.padEnd(32)} ${String(v.source).padEnd(28)} ${v.skipped ? '' : 'ERRO: '}${v.error}`); continue; }
         if (v.folha) {
-          L.push(`  ${v.label.padEnd(32)} ${v.source.padEnd(28)} ${String(v.carga).padStart(8)} ${String(v.missing).padStart(10)} ${pct(v.carga, v.missing).padStart(8)}   falta ${v.falta} · diverge ${v.diverge}${v.rmEmpty ? ' (RM sem linhas nas coligadas: nada desta carga subiu — tudo é FALTA)' : ''}`);
-          if (v.byColigada && v.byColigada.length > 1) for (const b of v.byColigada) L.push(`  ${''.padEnd(32)} ${`  coligada ${b.coligada}`.padEnd(28)} ${String(b.carga).padStart(8)} ${String(b.missing).padStart(10)} ${pct(b.carga, b.missing).padStart(8)}   falta ${b.falta} · diverge ${b.diverge}`);
+          L.push(`  ${v.label.padEnd(32)} ${v.source.padEnd(28)} ${String(v.carga).padStart(8)} ${String(v.missing).padStart(10)} ${pct(v.carga - (v.cliente || 0), v.missing).padStart(8)}   falta ${v.falta} · diverge ${v.diverge}${v.cliente !== undefined ? ` · do cliente ${v.cliente}` : ''}${v.rmEmpty ? ' (RM sem linhas nas coligadas: nada desta carga subiu — tudo é FALTA)' : ''}`);
+          if (v.byColigada && v.byColigada.length > 1) for (const b of v.byColigada) L.push(`  ${''.padEnd(32)} ${`  coligada ${b.coligada}`.padEnd(28)} ${String(b.carga).padStart(8)} ${String(b.missing).padStart(10)} ${pct(b.carga - (b.cliente || 0), b.missing).padStart(8)}   falta ${b.falta} · diverge ${b.diverge}${b.cliente !== undefined ? ` · do cliente ${b.cliente}` : ''}`);
           const extra = [v.keyCols && `chave ${v.keyCols.join('+')}`, v.excluded ? `${v.excluded} linha(s) ignorada(s) pelas regras` : null, ...(v.rules || []).map((r) => `regra: ${r}`), ...(v.notes || []), ...(v.warnings || []).map((w) => `ATENÇÃO: ${w}`)].filter(Boolean);
           for (const x of extra) L.push(`  ${''.padEnd(32)} ${x}`);
           continue;
@@ -405,7 +412,7 @@ function mount(app, deps, base) {
     for (const v of validation || []) {
       if (!v.files) continue;
       v.dl = { txt: v.files.txt.map((t) => ({ i: add(t.file, 'txt', v.label, { coligada: t.coligada, rows: t.rows }), coligada: t.coligada, rows: t.rows })),
-        falta: v.files.falta ? add(v.files.falta, 'falta', v.label) : null, diverge: v.files.diverge ? add(v.files.diverge, 'diverge', v.label) : null };
+        falta: v.files.falta ? add(v.files.falta, 'falta', v.label) : null, diverge: v.files.diverge ? add(v.files.diverge, 'diverge', v.label) : null, cliente: v.files.cliente ? add(v.files.cliente, 'cliente', v.label) : null };
     }
     job.files = files;
     return files.length;

@@ -558,6 +558,55 @@ test('Folha: campos a mais por base — validados, na consulta do RM (neutra) e 
   assert.throws(() => F.cleanRules({ tables: { PFFINANC: { extra: [{ rm: 'HORA', src: 'Hora', kind: 'text' }], fields: { HORA: { mode: 'tolerancia', tol: 1 } } } } }, tabs), /não se aplica/, 'modos pelo tipo do campo a mais');
 });
 
+test('Folha: escopo da migração — condições validadas, consulta do RM neutra, classificação só com as colunas na cópia', () => {
+  const tabs = C.systemOf('folha').tables; const fin = folhaDef('PFFINANC');
+  const one = (c) => F.cleanRules({ scope: [c] }, tabs);
+  const r = one({ field: 'RECCREATEDBY', op: 'em', values: ' migra.um , MIGRA.UM, dominio\\ana ' });
+  assert.deepEqual(r, { tables: {}, scope: [{ field: 'RECCREATEDBY', op: 'em', values: ['migra.um', 'dominio\\ana'] }] }, 'sem repetir (sem caixa)');
+  assert.equal(F.describeScope(r), 'RECCREATEDBY é um destes migra.um, dominio\\ana');
+  assert.deepEqual(F.cleanRules({ scope: [{ field: 'RECCREATEDBY', op: 'em', values: '' }] }, tabs), { tables: {} }, 'condição vazia = sem escopo');
+  for (const bad of [{ field: 'NOME', op: 'em', values: 'x' }, { field: 'constructor', op: 'em', values: 'x' }, { field: 'RECCREATEDBY', op: 'toString', values: 'x' }, { field: 'RECCREATEDBY', op: 'ate', values: '01/01/2026' },
+    { field: 'RECCREATEDON', op: 'ate', values: '31/02/2026' }, { field: 'RECCREATEDBY', op: 'em', values: ["x') OR 1=1--"] }]) assert.throws(() => one(bad), (e) => e.code === 'LV_RULES_INVALID', JSON.stringify(bad));
+  // consulta do RM: só SELECT, com as colunas de quem criou/alterou; sem escopo é a do modelo
+  assert.deepEqual(F.scopeCols({ tables: {} }), []);
+  const rm = F.rmSqlOf('PFFINANC', fin.fields, F.scopeCols(r));
+  assert.match(rm, /VALORORIGINAL,\n  RECCREATEDBY,\n  RECMODIFIEDBY\nFROM PFFINANC\nWHERE CODCOLIGADA = \{\{CODCOLIGADA\}\}$/);
+  assert.ok(!SQLSERVER_ONLY.test(rm) && !/migra/i.test(rm), 'comum a SQL Server e Oracle; o usuário do filtro não vai ao RM');
+  const z = zColsOf(fin);
+  const plain = F.build(fin, { zCols: z, rmCols: rmColsOf(fin), coligadas: [1] });
+  const lack = F.build(fin, { zCols: z, rmCols: rmColsOf(fin), coligadas: [1], rules: r });
+  assert.equal(lack.owner, false); assert.equal(lack.sql.falta, plain.sql.falta); assert.equal(lack.sql.diverge, plain.sql.diverge); assert.match(lack.warnings.join(), /RECCREATEDBY.*não foi aplicado/);
+  const on = F.build(fin, { zCols: z, rmCols: [...rmColsOf(fin), { name: 'RECCREATEDBY', type: 'nvarchar' }], coligadas: [1], rules: r });
+  assert.equal(on.owner, true); assert.match(on.sql.falta, /IN \(N'MIGRA\.UM', N'DOMINIO\\ANA'\)/); assert.match(on.sql.falta, /\[LV~C\]/); assert.match(on.sql.diverge, /\[RM RECCREATEDBY\]/);
+  const dt = F.build(fin, { zCols: z, rmCols: [...rmColsOf(fin), { name: 'RECCREATEDON', type: 'nvarchar' }], coligadas: [1], rules: one({ field: 'RECCREATEDON', op: 'ate', values: '30/09/2026' }) });
+  assert.match(dt.sql.falta, /<= CONVERT\(DATE, N'20260930', 112\)/);
+  assert.equal(F.build(fin, { zCols: z, coligadas: [1], rmEmpty: true, rules: r }).owner, false, 'RM sem linhas: tudo é FALTA');
+});
+
+test('API Folha: escopo da migração salvo por base, entra na consulta do RM ao Conferir e some ao voltar ao padrão', async (t) => {
+  t.after(() => api('PUT', `${B}/folha/rules`, { database: 'BASE_TESTE', rules: { tables: {} } }));
+  const scope = [{ field: 'RECCREATEDBY', op: 'em', values: 'usuario.migracao' }];
+  const put = await api('PUT', `${B}/folha/rules`, { database: 'BASE_TESTE', rules: { tables: {}, scope } });
+  assert.equal(put.status, 200, JSON.stringify(put.json)); assert.deepEqual(put.json.rules.scope, [{ ...scope[0], values: ['usuario.migracao'] }]);
+  assert.equal((await api('PUT', `${B}/folha/rules`, { database: 'BASE_TESTE', rules: { scope: [{ field: 'X; DROP', op: 'em', values: 'a' }] } })).status, 400);
+  const conn = store.data.connections[0];
+  const sq = await api('POST', `${B}/folha/sql`, { connectionId: conn.id, database: 'BASE_TESTE', table: 'PFHSTSAL', coligadas: '7' });
+  assert.equal(sq.status, 200, JSON.stringify(sq.json)); assert.match(sq.json.sql.rm, /RECCREATEDBY,\s+RECMODIFIEDBY\s+FROM PFHSTSAL/); assert.match(sq.json.text, /escopo: .*usuario\.migracao/);
+  const back = await api('PUT', `${B}/folha/rules`, { database: 'BASE_TESTE', rules: { tables: {} } });
+  assert.equal(back.json.rules.scope, undefined);
+});
+
+test('Folha: leitura em fluxo não perde linha — driver que descarta na pausa nunca é pausado; leitura incompleta é erro', async () => {
+  const { EventEmitter } = require('events'); const { streamRows } = require('../src/tools/load-validator/sql');
+  // imita o msnodesqlv8: linha que chega com a leitura pausada some
+  const fake = (n, sent) => { const r = new EventEmitter(); r.paused = false; r.pause = () => { r.paused = true; }; r.resume = () => { r.paused = false; };
+    r.query = () => setImmediate(() => { r.emit('recordset', [{ name: 'A' }]); for (let i = 0; i < n; i++) if (!r.paused) r.emit('row', [i]); r.emit('done', { rowsAffected: sent }); }); return r; };
+  const full = new Map([['csv', Object.assign(new EventEmitter(), { writableNeedDrain: true })]]); // disco atrasado
+  assert.equal((await streamRows(fake(50, []), 'x', () => {}, full)).rows, 50);
+  await assert.rejects(streamRows(fake(50, [50]), 'x', () => {}, new Map([['csv', Object.assign(new EventEmitter(), { writableNeedDrain: true })]]), null, true), /leitura incompleta da base \(1 de 50/);
+  assert.equal((await streamRows(fake(3, [3]), 'x', () => {}, new Map(), null, true)).rows, 3);
+});
+
 test('Folha: TXT no layout do Hop — Double do Java, aspas só quando precisa, CRLF, nome por coligada', () => {
   assert.deepEqual(['0', 1, 3304.8, 0.0005, 12345678.9, -2, 1e-7].map(F.javaDouble), ['0.0', '1.0', '3304.8', '5.0E-4', '1.23456789E7', '-2.0', '1.0E-7']);
   assert.deepEqual(F.txtLine([' 0001 ', 12, 3304.8, null, 'a;b', 'o "x" y'], ['text', 'int', 'double', 'text', 'text', 'text']), { line: '0001;12;3304.8;;"a;b";"o ""x"" y"\r\n', enclosed: 2 });

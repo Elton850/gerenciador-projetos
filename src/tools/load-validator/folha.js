@@ -9,6 +9,8 @@
 // "Não subiu" (como antes) = FALTA + DIVERGE.
 // Normalização dos dois lados (na base, SQL Server): texto aparado (vazio = nulo), inteiros e valores com vírgula ou ponto,
 // datas comparadas pelo dia (carga ddmmaaaa[ hh:mm:ss] × RM ISO, texto ou tipo data). Valores: vazio conta como 0.
+// Escopo da migração (opcional, por base): quem criou a linha no RM (RECCREATEDBY…) separa o que é da migração do que é DO CLIENTE
+// (lançado/calculado no RM depois da carga). Só classifica: nenhuma linha some. Ver "Escopo da migração" abaixo.
 // Regras da base (tela): por campo de valor — exato | tolerância (valores) | ignorar zeros à esquerda (textos) | não comparar;
 // por tabela — ignorar linhas da carga com <campo> em <valores>. Chave: exato (textos aceitam "zeros à esquerda").
 'use strict';
@@ -68,12 +70,73 @@ function withExtra(def, rules) {
   if (!extra.length) return def;
   return { ...def, fields: [...def.fields, ...extra.map((e) => ({ rm: e.rm, src: e.src, kind: e.kind, key: false, mode: 'exato', extra: true }))] };
 }
-// Consulta do RM da tabela: só as colunas dos campos + a coligada (sintaxe comum a SQL Server e Oracle).
-const rmSqlOf = (table, fields) => `SELECT\n${fields.map((f) => `  ${f.rm}`).join(',\n')}\nFROM ${table}\nWHERE CODCOLIGADA = {{CODCOLIGADA}}`;
+
+// ---------- Escopo da migração (por base) ----------
+// Condições (todas valem juntas) que dizem quais linhas do RM são DA MIGRAÇÃO; as outras são DO CLIENTE. Valores vêm da tela,
+// nunca SQL. Efeito na comparação (carga igual ao RM continua "no RM", seja de quem for a linha):
+//   DIVERGE: a chave só existe no RM em linha do cliente → "do cliente"; se houver linha da migração com a chave, segue DIVERGE.
+//   FALTA: a mesma pessoa tem, na mesma tabela e no mesmo mês, linha do cliente no RM → "do cliente" (fora do TXT complementar).
+//          Mês = competência (ficha) ou a data da chave (pagamento, nas férias); sem data na chave (dependentes): a pessoa.
+// Linha do RM sem o campo preenchido não tem dono conhecido: conta como da migração (não esconde erro).
+const SCOPE_FIELDS = { RECCREATEDBY: 'user', RECMODIFIEDBY: 'user', RECCREATEDON: 'date', RECMODIFIEDON: 'date' };
+const SCOPE_OPS = { user: { em: 'é um destes', nao: 'não é nenhum destes', prefixo: 'começa com' }, date: { ate: 'até o dia', desde: 'a partir do dia' } };
+const SCOPE_ALWAYS = ['RECCREATEDBY', 'RECMODIFIEDBY']; // sempre extraídas com o escopo ligado: vão aos CSV (quem criou/alterou)
+const USER_RE = /^[\p{L}\p{N} ._@$\\/-]{1,80}$/u;
+const MAX_SCOPE = 4;
+const MAX_SCOPE_VALUES = 50;
+function cleanScope(list) {
+  if (list === undefined || list === null) return [];
+  if (!Array.isArray(list)) throw fail('Escopo da migração inválido.');
+  const out = [];
+  for (const c of list) {
+    const field = String((c && c.field) || ''); const op = String((c && c.op) || '');
+    const type = Object.hasOwn(SCOPE_FIELDS, field) ? SCOPE_FIELDS[field] : null;
+    if (!type) throw fail(`Escopo da migração: campo desconhecido (${field || 'vazio'}).`);
+    if (!Object.hasOwn(SCOPE_OPS[type], op)) throw fail(`Escopo da migração: condição inválida para ${field}.`);
+    const raw = Array.isArray(c.values) ? c.values : String(c.values ?? '').split(/[,;\n]+/);
+    const seen = new Set();
+    const values = raw.map((v) => String(v).trim()).filter((v) => v && !seen.has(v.toUpperCase()) && seen.add(v.toUpperCase()));
+    if (!values.length) continue;
+    if (values.length > MAX_SCOPE_VALUES) throw fail(`Escopo da migração: no máximo ${MAX_SCOPE_VALUES} valores em ${field}.`);
+    if (type === 'date') {
+      if (values.length !== 1 || !scopeDate(values[0])) throw fail(`Escopo da migração: informe uma data válida em ${field} (dd/mm/aaaa).`);
+    } else for (const v of values) if (!USER_RE.test(v)) throw fail(`Escopo da migração: usuário “${v}” inválido (letras, números, espaço e . _ @ $ - / \\; até 80).`);
+    out.push({ field, op, values });
+  }
+  if (out.length > MAX_SCOPE) throw fail(`Escopo da migração: no máximo ${MAX_SCOPE} condições.`);
+  return out;
+}
+// dd/mm/aaaa → aaaammdd (literal de data sem ambiguidade no SQL Server); inválida = null
+function scopeDate(v) {
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(String(v).trim());
+  if (!m) return null;
+  const d = new Date(Date.UTC(+m[3], +m[2] - 1, +m[1]));
+  return +m[3] >= 1900 && d.getUTCDate() === +m[1] && d.getUTCMonth() === +m[2] - 1 ? `${m[3]}${m[2]}${m[1]}` : null;
+}
+const scopeOf = (rules) => (rules && Array.isArray(rules.scope) ? rules.scope : []);
+const scopeCols = (rules) => (scopeOf(rules).length ? [...new Set([...SCOPE_ALWAYS, ...scopeOf(rules).map((c) => c.field)])] : []);
+const describeScope = (rules) => scopeOf(rules).map((c) => `${c.field} ${SCOPE_OPS[SCOPE_FIELDS[c.field]][c.op]} ${c.values.length > 6 ? `${c.values.slice(0, 6).join(', ')}… (${c.values.length})` : c.values.join(', ')}`).join(' e ');
+// Condição "linha da migração" sobre a cópia do RM (R0). col: { name, type } da coluna na base.
+function scopeCond(c, col) {
+  const x = `R0.${qn(col.name)}`;
+  if (SCOPE_FIELDS[c.field] === 'date') {
+    const d = DATE_TYPES.has(col.type) ? `CAST(${x} AS DATE)` : `TRY_CONVERT(DATE, LEFT(${txtOf(x, 40)}, 10))`;
+    return `(${d} IS NULL OR ${d} ${c.op === 'ate' ? '<=' : '>='} CONVERT(DATE, ${lit(scopeDate(c.values[0]))}, 112))`;
+  }
+  const u = `UPPER(${txtOf(x, 200)})`;
+  const list = c.values.map((v) => v.toUpperCase());
+  const test = c.op === 'prefixo' ? `(${list.map((v) => `LEFT(${u}, ${v.length}) = ${lit(v)}`).join(' OR ')})` : `${u} ${c.op === 'nao' ? 'NOT IN' : 'IN'} (${list.map(lit).join(', ')})`;
+  return `(NULLIF(${u}, N'') IS NULL OR ${test})`;
+}
+
+// Consulta do RM da tabela: só as colunas dos campos (+ as do escopo da migração) + a coligada (sintaxe comum a SQL Server e Oracle).
+const rmSqlOf = (table, fields, more = []) => `SELECT\n${[...new Set([...fields.map((f) => f.rm), ...more])].map((c) => `  ${c}`).join(',\n')}\nFROM ${table}\nWHERE CODCOLIGADA = {{CODCOLIGADA}}`;
 
 // Entrada da tela → regras limpas (só o que difere do padrão do modelo). Campo/modo/valor fora do permitido = erro claro.
 function cleanRules(input, tables) {
   const out = { tables: {} };
+  const scope = cleanScope(input && typeof input === 'object' ? input.scope : null);
+  if (scope.length) out.scope = scope;
   const src = input && typeof input === 'object' && input.tables && typeof input.tables === 'object' ? input.tables : {};
   for (const t of tables) {
     const r = src[t.table];
@@ -169,7 +232,8 @@ function assertRead(sql, what) {
 // ---------- Montagem ----------
 // def: item .folha do modelo; zCols/rmCols: [{ name, type }] na ordem das colunas (sys.columns); coligadas: lista ou null;
 // rmEmpty: o RM não tem linhas nas coligadas (toda a carga é FALTA, sem comparar com cópia antiga).
-// Devolve { error } ou { sql: { carga, excluded, falta, diverge, dup }, outColumns, txt, keyCols, compared, warnings, notes, scoped }.
+// Devolve { error } ou { sql: { carga, excluded, falta, diverge, dup }, outColumns, txt, keyCols, compared, warnings, notes, scoped,
+// owner }. owner: escopo da migração ativo → FALTA e DIVERGE ganham a última coluna LV~C (1 = do cliente, 0 = da migração).
 function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEmpty = false }) {
   const def = withExtra(model, rules);
   const Zr = resolver(zCols); const Rr = resolver(rmCols);
@@ -220,7 +284,15 @@ function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEm
   const zFrom = `FROM [dbo].${qn(def.source)} AS Z0`;
   const zAll = [...zWhere, ...notExcluded];
   const cteZ = `Z AS (\n  SELECT Z0.*,\n    ${zSel.join(',\n    ')}\n  ${zFrom}${zAll.length ? `\n  WHERE ${zAll.join('\n    AND ')}` : ''}\n)`;
+  // escopo da migração: só com todas as colunas das condições na cópia do RM (senão, compara como antes e avisa)
+  let owner = null;
+  if (!rmEmpty && scopeOf(rules).length) {
+    const lack = scopeOf(rules).map((c) => c.field).filter((c) => !Rr(c));
+    if (lack.length) warnings.push(`a cópia do RM não tem ${[...new Set(lack)].join(', ')}: o escopo da migração não foi aplicado nesta tabela — extraia a tabela do RM de novo`);
+    else owner = { cond: scopeOf(rules).map((c) => scopeCond(c, Rr(c.field))).join(' AND '), cols: scopeCols(rules).map((c) => ({ rm: c, r: Rr(c) })).filter((x) => x.r && !vals.some((u) => u.f.rm === x.rm)) };
+  }
   const rSel = used.flatMap((u) => [`${u.f.rm === 'CODCOLIGADA' ? `TRY_CAST(R0.${qn(u.r.name)} AS INT)` : normExpr(u.f.kind, u.mode, `R0.${qn(u.r.name)}`, u.r.type)} AS ${qn(u.alias)}`, ...(u.f.key ? [] : [`R0.${qn(u.r.name)} AS ${qn(u.raw)}`])]);
+  if (owner) rSel.push(`CASE WHEN ${owner.cond} THEN 1 ELSE 0 END AS ${qn('LV~M')}`, ...owner.cols.map((x) => `R0.${qn(x.r.name)} AS ${qn(`LV~A ${x.rm}`)}`));
   const cteR = `R AS (\n  SELECT ${rSel.join(',\n    ')}\n  FROM [dbo].${qn(def.table)} AS R0${cols && Rr('CODCOLIGADA') ? `\n  WHERE TRY_CAST(R0.${qn(Rr('CODCOLIGADA').name)} AS INT) IN (${cols.join(', ')})` : ''}\n)`;
   const keyEq = keys.map((u) => `R.${qn(u.alias)} = Z.${qn(u.alias)}`).join(' AND ');
 
@@ -243,7 +315,14 @@ function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEm
     sql.falta = assertRead(`WITH ${cteZ}\nSELECT ${outSel}, Z.${qn('LV~COL')}\nFROM Z${orderBy}`, 'FALTA');
     sql.diverge = null;
   } else {
-    sql.falta = assertRead(`WITH ${cteZ},\n${cteR}\nSELECT ${outSel}, Z.${qn('LV~COL')}\nFROM Z\nWHERE NOT EXISTS (SELECT 1 FROM R WHERE ${keyEq})${orderBy}`, 'FALTA');
+    if (owner) {
+      // pessoa + mês com linha do cliente no RM (em conjunto, sem laço por linha)
+      const person = keys.filter((u) => ['CODCOLIGADA', 'CHAPA'].includes(u.f.rm)); const k = (n) => keys.find((u) => u.f.rm === n);
+      const dt = k('DATAPAGTO') || keys.find((u) => u.f.kind === 'date');
+      const month = (a) => (k('ANOCOMP') && k('MESCOMP') ? `${a}.${qn(k('ANOCOMP').alias)} * 100 + ${a}.${qn(k('MESCOMP').alias)}` : dt ? `RIGHT(${a}.${qn(dt.alias)}, 6)` : '1');
+      const cteC = `C AS (SELECT DISTINCT ${person.map((u) => `R.${qn(u.alias)}`).join(', ')}, ${month('R')} AS ${qn('LV~P')} FROM R WHERE R.${qn('LV~M')} = 0)`;
+      sql.falta = assertRead(`WITH ${cteZ},\n${cteR},\n${cteC}\nSELECT ${outSel}, Z.${qn('LV~COL')}, CASE WHEN C.${qn('LV~P')} IS NULL THEN 0 ELSE 1 END AS ${qn('LV~C')}\nFROM Z\nLEFT JOIN C ON ${person.map((u) => `C.${qn(u.alias)} = Z.${qn(u.alias)}`).join(' AND ')} AND C.${qn('LV~P')} = ${month('Z')}\nWHERE NOT EXISTS (SELECT 1 FROM R WHERE ${keyEq})${orderBy}`, 'FALTA');
+    } else sql.falta = assertRead(`WITH ${cteZ},\n${cteR}\nSELECT ${outSel}, Z.${qn('LV~COL')}\nFROM Z\nWHERE NOT EXISTS (SELECT 1 FROM R WHERE ${keyEq})${orderBy}`, 'FALTA');
     if (vals.length) {
       const diff = vals.map((u) => `CASE WHEN ${eqExpr(u)} THEN N'' ELSE ${lit(`${u.f.rm} `)} END`);
       const score = vals.map((u) => `CASE WHEN ${eqExpr(u)} THEN 0 ELSE 1 END`).join(' + ');
@@ -252,10 +331,11 @@ function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEm
       // linha do RM ainda difere (equivale a "não existe linha do RM com a chave e todos os valores iguais"); mostra essa linha.
       const kv = [...keys, ...vals].map((u) => `Z.${qn(u.alias)}`).join(', ');
       const same = (u) => (u.f.key ? `P.${qn(u.alias)} = Z.${qn(u.alias)}` : `(P.${qn(u.alias)} = Z.${qn(u.alias)} OR (P.${qn(u.alias)} IS NULL AND Z.${qn(u.alias)} IS NULL))`);
+      const aud = owner ? owner.cols : [];
       sql.diverge = assertRead(`WITH ${cteZ},\n${cteR},\nG AS (SELECT DISTINCT ${kv} FROM Z),\n`
-        + `P AS (\n  SELECT ${kv}, RTRIM(CONCAT(${diff.join(', ')}, N'')) AS ${qn('CAMPOS DIVERGENTES')}, ${vals.map((u) => `R.${qn(u.raw)} AS ${qn(`RM ${u.f.rm}`)}`).join(', ')},\n`
-        + `    ${score} AS ${qn('LV~S')}, ROW_NUMBER() OVER (PARTITION BY ${kv} ORDER BY ${score}) AS ${qn('LV~N')}\n  FROM G AS Z JOIN R ON ${keyEq}\n)\n`
-        + `SELECT ${outSel}, P.${qn('CAMPOS DIVERGENTES')}, ${vals.map((u) => `P.${qn(`RM ${u.f.rm}`)}`).join(', ')}, Z.${qn('LV~COL')}\nFROM Z\n`
+        + `P AS (\n  SELECT ${kv}, RTRIM(CONCAT(${diff.join(', ')}, N'')) AS ${qn('CAMPOS DIVERGENTES')}, ${[...vals.map((u) => `R.${qn(u.raw)} AS ${qn(`RM ${u.f.rm}`)}`), ...aud.map((x) => `R.${qn(`LV~A ${x.rm}`)} AS ${qn(`RM ${x.rm}`)}`), ...(owner ? [`R.${qn('LV~M')} AS ${qn('LV~M')}`] : [])].join(', ')},\n`
+        + `    ${score} AS ${qn('LV~S')}, ROW_NUMBER() OVER (PARTITION BY ${kv} ORDER BY ${owner ? `CASE WHEN ${score} = 0 THEN 0 ELSE 1 END, R.${qn('LV~M')} DESC, ` : ''}${score}) AS ${qn('LV~N')}\n  FROM G AS Z JOIN R ON ${keyEq}\n)\n`
+        + `SELECT ${outSel}, P.${qn('CAMPOS DIVERGENTES')}, ${[...vals.map((u) => u.f.rm), ...aud.map((x) => x.rm)].map((c) => `P.${qn(`RM ${c}`)}`).join(', ')}, Z.${qn('LV~COL')}${owner ? `, 1 - P.${qn('LV~M')} AS ${qn('LV~C')}` : ''}\nFROM Z\n`
         + `JOIN P ON ${[...keys, ...vals].map(same).join(' AND ')}\nWHERE P.${qn('LV~N')} = 1 AND P.${qn('LV~S')} > 0${orderBy}`, 'DIVERGE');
     } else sql.diverge = null;
   }
@@ -265,7 +345,8 @@ function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEm
   const kinds = txtCols.map((c) => txtType(c.type));
   const bad = txtCols.filter((c, i) => !kinds[i]);
   const txt = { columns: txtCols.map((c) => c.name), index: txtCols.map((c) => outColumns.indexOf(c.name)), kinds, pending: bad.length ? `tipo sem conversão conferida para o TXT: ${bad.map((c) => `${c.name} (${c.type})`).join(', ')}` : null };
-  return { sql, outColumns, txt, keyCols: keys.map((u) => u.f.rm), compared: vals.map((u) => (u.mode === 'exato' ? u.f.rm : `${u.f.rm} (${u.mode === 'tolerancia' ? `±${String(u.tol).replace('.', ',')}` : MODE_LABEL[u.mode]})`)), warnings, notes, scoped: !!(zColig && cols) };
+  return { sql, outColumns, txt, keyCols: keys.map((u) => u.f.rm), compared: vals.map((u) => (u.mode === 'exato' ? u.f.rm : `${u.f.rm} (${u.mode === 'tolerancia' ? `±${String(u.tol).replace('.', ',')}` : MODE_LABEL[u.mode]})`)), warnings, notes, scoped: !!(zColig && cols), owner: !!owner,
+    divColumns: ['CAMPOS DIVERGENTES', ...vals.map((u) => `RM ${u.f.rm}`), ...(owner ? owner.cols.map((x) => `RM ${x.rm}`) : [])] };
 }
 
 // ---------- TXT do Hop ----------
@@ -310,4 +391,4 @@ function txtName(source, coligada) {
 const publicModel = (tables) => tables.filter((t) => t.folha).map((t) => ({ table: t.table, title: t.title, source: t.folha.source,
   fields: t.folha.fields.map((f) => ({ rm: f.rm, src: f.src, kind: f.kind, key: f.key, mode: f.mode, modes: modesFor(f) })) }));
 
-module.exports = { MODE_LABEL, KINDS, KIND_LABEL, MAX_EXTRA, modesFor, cleanExtra, withExtra, rmSqlOf, cleanRules, describeRules, normName, resolver, normExpr, build, javaDouble, txtType, txtLine, txtName, publicModel };
+module.exports = { MODE_LABEL, KINDS, KIND_LABEL, MAX_EXTRA, modesFor, cleanExtra, withExtra, rmSqlOf, SCOPE_FIELDS, SCOPE_OPS, cleanScope, scopeOf, scopeCols, describeScope, cleanRules, describeRules, normName, resolver, normExpr, build, javaDouble, txtType, txtLine, txtName, publicModel };

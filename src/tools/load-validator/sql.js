@@ -175,7 +175,7 @@ async function validate(core, conn, password, { items, coligadas = null }, { pro
     for (const it of items) {
       if (it.skip) { out.push({ label: it.label, source: it.source, error: it.skip, skipped: true }); progress({ done: ++done, total: items.length, table: it.label }); continue; }
       if (it.folha) {
-        try { out.push(await validateFolha(req, it, coligadas)); } catch (e) { out.push({ label: it.label, source: it.source, folha: true, error: core.friendly(e) }); }
+        try { out.push(await validateFolha(req, it, coligadas, conn.auth === 'sql')); } catch (e) { out.push({ label: it.label, source: it.source, folha: true, error: core.friendly(e) }); }
         progress({ done: ++done, total: items.length, table: it.label });
         continue;
       }
@@ -223,8 +223,11 @@ async function columns(core, conn, password, { tables }) {
   const list = [...new Set((Array.isArray(tables) ? tables : []).map((t) => checkName(t, 'tabela')))].slice(0, 10);
   return readTx(core, conn, password, async (req) => { const out = {}; for (const t of list) out[t] = await columnsOf(req, t); return out; });
 }
-// Lê uma consulta em streaming, linha a linha (arrays), respeitando a velocidade do disco (pausa a leitura até os arquivos drenarem).
-function streamRows(req, sql, onRow, sinks, onColumns = null) {
+// Lê uma consulta em streaming, linha a linha (arrays). canPause: pausa a leitura até os arquivos drenarem. Só com o driver tedious
+// (usuário/senha SQL): o msnodesqlv8 (autenticação do Windows) DESCARTA as linhas que chegam com a leitura pausada (o mssql só as emite
+// com !paused) e a contagem sairia menor, sem erro; nele os arquivos seguram a fila em memória, como na cópia de segurança.
+// Trava: se o servidor informa quantas linhas devolveu e o total lido não bate, é erro (nunca um resultado a menos).
+function streamRows(req, sql, onRow, sinks, onColumns = null, canPause = false) {
   return new Promise((resolve, reject) => {
     let columns = null; let failed = null; let rows = 0; let waiting = 0;
     req.stream = true; req.arrayRowMode = true;
@@ -232,17 +235,21 @@ function streamRows(req, sql, onRow, sinks, onColumns = null) {
     req.on('row', (r) => {
       rows++;
       onRow(Array.isArray(r) ? r : columns.map((c) => r[c]));
-      for (const s of sinks.values()) if (s.writableNeedDrain && !s.lvWaiting) { s.lvWaiting = true; waiting++; req.pause(); s.once('drain', () => { s.lvWaiting = false; if (--waiting === 0) req.resume(); }); }
+      if (canPause) for (const s of sinks.values()) if (s.writableNeedDrain && !s.lvWaiting) { s.lvWaiting = true; waiting++; req.pause(); s.once('drain', () => { s.lvWaiting = false; if (--waiting === 0) req.resume(); }); }
     });
     req.on('error', (e) => { failed = e; });
-    req.on('done', () => (failed ? reject(failed) : resolve({ columns, rows })));
+    req.on('done', (d) => {
+      const sent = d && Array.isArray(d.rowsAffected) ? d.rowsAffected.at(-1) : undefined;
+      if (!failed && Number.isInteger(sent) && sent >= 0 && sent !== rows) failed = new Error(`leitura incompleta da base (${rows} de ${sent} linhas): rode a validação de novo.`);
+      if (failed) reject(failed); else resolve({ columns, rows });
+    });
     req.query(sql);
   });
 }
 const closeAll = (sinks) => Promise.all([...sinks.values()].map((s) => new Promise((ok, ko) => { s.once('error', ko); s.end(ok); })));
 
 // it: { label, source, folha (modelo da tabela), rules, rmEmpty, dir } → contagens, CSV/TXT e o SQL que rodou.
-async function validateFolha(req, it, coligadas) {
+async function validateFolha(req, it, coligadas, canPause = false) {
   const src = checkName(it.source, 'tabela'); const rmTable = checkName(it.folha.table, 'tabela');
   const base = { label: it.label, source: src, folha: true };
   const zCols = await columnsOf(req, src);
@@ -260,13 +267,28 @@ async function validateFolha(req, it, coligadas) {
   const label = String(it.label).replace(/[^A-Za-z0-9]+/g, '_');
   const csvHead = (cols) => `\uFEFF${cols.map(csvCell).join(';')}\r\n`;
   const nOut = b.outColumns.length;
+  const int = (x) => (x === null || x === undefined ? null : Number(x));
+  // Escopo da migração: linhas do cliente saem de FALTA/DIVERGE (e do TXT) e vão para DO_CLIENTE_<tabela>.csv, com o motivo.
+  const cli = { falta: 0, diverge: 0 }; const cliBy = new Map(); const clienteCsv = path.join(it.dir, `DO_CLIENTE_${label}.csv`);
+  const csinks = new Map(); // separado dos outros: fica aberto entre as duas consultas
+  const toClient = (kind, col, cells) => {
+    cli[kind]++; cliBy.set(col, (cliBy.get(col) || 0) + 1);
+    if (!csinks.has('cli')) { const s = fs.createWriteStream(clienteCsv); s.write(csvHead(['SITUACAO', ...b.outColumns, ...b.divColumns])); csinks.set('cli', s); }
+    const why = kind === 'falta' ? 'Não está no RM, e a pessoa tem lançamento do cliente no mesmo mês' : 'Está no RM com outro valor, em linha do cliente';
+    const blank = kind === 'falta' ? b.divColumns.map(() => null) : [];
+    csinks.get('cli').write(`${[why, ...cells, ...blank].map(csvCell).join(';')}\r\n`);
+  };
+  const drains = () => ({ values: () => [...sinks.values(), ...csinks.values()] });
 
   // FALTA → FALTA_<tabela>.csv + COMPLEMENTO\COL_<n>\<TABELA>_COL_<n>.txt (layout do Hop, sem CODCOLIGADA)
   const sinks = new Map(); const faltaBy = new Map(); const txt = new Map(); let enclosed = 0; let noColigada = 0;
   const faltaCsv = path.join(it.dir, `FALTA_${label}.csv`);
   const sink = (key, file, head) => { if (!sinks.has(key)) { fs.mkdirSync(path.dirname(file), { recursive: true }); const s = fs.createWriteStream(file); if (head) s.write(head); sinks.set(key, s); } return sinks.get(key); };
-  const falta = await streamRows(req(), b.sql.falta, (r) => {
-    const col = r[nOut] === null || r[nOut] === undefined ? null : Number(r[nOut]);
+  let faltaRows = 0;
+  await streamRows(req(), b.sql.falta, (r) => {
+    const col = int(r[nOut]);
+    if (b.owner && Number(r[nOut + 1]) === 1) { toClient('falta', col, r.slice(0, nOut)); return; }
+    faltaRows++;
     faltaBy.set(col, (faltaBy.get(col) || 0) + 1);
     sink('csv', faltaCsv, csvHead(b.outColumns)).write(`${r.slice(0, nOut).map(csvCell).join(';')}\r\n`);
     if (b.txt.pending) return;
@@ -277,33 +299,36 @@ async function validateFolha(req, it, coligadas) {
     enclosed += l.enclosed;
     sink(`txt${col}`, file).write(l.line);
     const t = txt.get(col) || { coligada: col, file, rows: 0 }; t.rows++; txt.set(col, t);
-  }, sinks);
+  }, drains(), null, canPause);
   await closeAll(sinks); sinks.clear();
 
   // DIVERGE → DIVERGE_<tabela>.csv (carga + CAMPOS DIVERGENTES + valores do RM)
   const divBy = new Map(); let divergeRows = 0; const divergeCsv = path.join(it.dir, `DIVERGE_${label}.csv`);
   if (b.sql.diverge) {
     let head = null;
-    const d = await streamRows(req(), b.sql.diverge, (r) => {
-      const col = r[r.length - 1] === null || r[r.length - 1] === undefined ? null : Number(r[r.length - 1]);
+    const iCol = nOut + b.divColumns.length; // depois das colunas do CSV: coligada e, com escopo, LV~C
+    await streamRows(req(), b.sql.diverge, (r) => {
+      const col = int(r[iCol]);
+      if (b.owner && Number(r[iCol + 1]) === 1) { toClient('diverge', col, r.slice(0, iCol)); return; }
+      divergeRows++;
       divBy.set(col, (divBy.get(col) || 0) + 1);
-      sink('div', divergeCsv, head).write(`${r.slice(0, -1).map(csvCell).join(';')}\r\n`);
-    }, sinks, (cols) => { head = csvHead(cols.slice(0, -1)); });
-    divergeRows = d.rows;
+      sink('div', divergeCsv, head).write(`${r.slice(0, iCol).map(csvCell).join(';')}\r\n`);
+    }, drains(), (cols) => { head = csvHead(cols.slice(0, iCol)); }, canPause);
   }
-  await closeAll(sinks);
+  await closeAll(sinks); await closeAll(csinks);
 
   const order = coligadas && coligadas.length ? coligadas : [...cargaBy.keys()].filter((c) => c !== null).sort((x, y) => x - y);
-  const byColigada = order.map((c) => { const fa = faltaBy.get(c) || 0; const dv = divBy.get(c) || 0; return { coligada: c, carga: cargaBy.get(c) || 0, missing: fa + dv, falta: fa, diverge: dv }; });
+  const byColigada = order.map((c) => { const fa = faltaBy.get(c) || 0; const dv = divBy.get(c) || 0; return { coligada: c, carga: cargaBy.get(c) || 0, missing: fa + dv, falta: fa, diverge: dv, ...(b.owner ? { cliente: cliBy.get(c) || 0 } : {}) }; });
   const warnings = [...b.warnings];
-  if (b.txt.pending && falta.rows) warnings.push(`TXT não gerado: ${b.txt.pending}`);
+  if (b.txt.pending && faltaRows) warnings.push(`TXT não gerado: ${b.txt.pending}`);
   if (noColigada) warnings.push(`${noColigada} linha(s) FALTA sem coligada numérica na carga: ficaram só no CSV`);
   if (enclosed) warnings.push(`${enclosed} campo(s) com ";" ou aspas: foram entre aspas no TXT (confira o layout antes de importar)`);
   if (dupKeys) warnings.push(`${dupKeys} linha(s) da carga com a chave repetida (${b.keyCols.join(' + ')}): o RM guarda uma só`);
-  return { ...base, carga, cargaTotal, excluded, dupKeys, falta: falta.rows, diverge: divergeRows, missing: falta.rows + divergeRows,
+  return { ...base, carga, cargaTotal, excluded, dupKeys, falta: faltaRows, diverge: divergeRows, missing: faltaRows + divergeRows,
+    ...(b.owner ? { cliente: cli.falta + cli.diverge, clienteFalta: cli.falta, clienteDiverge: cli.diverge } : {}),
     scoped: b.scoped, rmEmpty: !!it.rmEmpty, byColigada, keyCols: b.keyCols, compared: b.compared, notes: b.notes, warnings,
-    files: { falta: falta.rows ? faltaCsv : null, diverge: divergeRows ? divergeCsv : null, txt: [...txt.values()].sort((x, y) => x.coligada - y.coligada) },
-    file: falta.rows ? faltaCsv : null, sql: b.sql.falta, sqlDiverge: b.sql.diverge };
+    files: { falta: faltaRows ? faltaCsv : null, diverge: divergeRows ? divergeCsv : null, cliente: cli.falta + cli.diverge ? clienteCsv : null, txt: [...txt.values()].sort((x, y) => x.coligada - y.coligada) },
+    file: faltaRows ? faltaCsv : null, sql: b.sql.falta, sqlDiverge: b.sql.diverge };
 }
 
 // Colunas da chave de uma tabela do RM gravada na base (para o complemento). Só leitura.
@@ -320,4 +345,4 @@ async function keys(core, conn, password, { table, columns }) {
   });
 }
 
-module.exports = { precheck, dump, replace, validate, keys, assertGenerated, csvCell, validateFolha, columnsOf, columns };
+module.exports = { precheck, dump, replace, validate, keys, assertGenerated, csvCell, validateFolha, streamRows, columnsOf, columns };

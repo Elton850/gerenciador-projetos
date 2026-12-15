@@ -1,7 +1,7 @@
 // Validação de Carga — dados persistidos em data.tools.loadValidator (completados na carga por ensureData, idempotente):
 //   rm:   conexões da API do RM { id, name, url, user, passwordEnc (DPAPI), createdAt, updatedAt } — a senha nunca vai à tela;
 //   last: últimas escolhas da tela (sistema, conexões, banco, coligada, períodos, pastas, tabelas) — conveniência;
-//   folhaRules: regras de comparação da Folha por base de migração { [banco em minúsculas]: { tables, updatedAt } } (folha.cleanRules).
+//   folhaRules: regras de comparação da Folha por base de migração { [banco em minúsculas]: { tables, scope, updatedAt } } (folha.cleanRules).
 'use strict';
 
 function ensureData(data) {

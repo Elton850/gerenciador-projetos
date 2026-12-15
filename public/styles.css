@@ -1842,6 +1842,10 @@ p.lv-callout { padding-left: 12px; }
 .lv-add:empty { display: none; }
 .lv-add .lv-excl-row select { width: auto; flex: none; font-size: 12px; padding: 1px 4px; }
 .lv-add input.lv-rmcol { width: 12em; flex: none; font-size: 12px; padding: 2px 6px; text-transform: uppercase; }
+.lv-scope { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; }
+.lv-scope .lv-excl-row { width: 100%; }
+.lv-scope p { margin: 0; }
+.lv-scope-prev .mono { overflow-wrap: anywhere; }
 pre.code.lv-sqlview { max-height: 60vh; }
 
 /* Backup: partes e horários (v1.30.0) */

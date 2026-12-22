@@ -4,7 +4,7 @@
 // Para cada linha da carga (nas coligadas escolhidas, menos as excluídas pelas regras):
 //   NO RM   = existe no RM um registro com a mesma CHAVE (PK do RM) e os mesmos valores comparados;
 //   FALTA   = a chave não existe no RM → vai para o TXT complementar (layout do Hop, um arquivo por coligada) e FALTA_<tabela>.csv;
-//   DIVERGE = a chave existe com outro valor → DIVERGE_<tabela>.csv (carga + campos divergentes + valor do RM lado a lado).
+//   DIVERGE = a chave existe com outro valor → DIVERGE_<tabela>.xlsx (carga + campos divergentes + valor do RM lado a lado).
 //             Não entra no TXT: importar de novo duplicaria ou seria recusado; é para conferir.
 // "Não subiu" (como antes) = FALTA + DIVERGE.
 // Normalização dos dois lados (na base, SQL Server): texto aparado (vazio = nulo), inteiros e valores com vírgula ou ponto,

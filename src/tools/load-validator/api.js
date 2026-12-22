@@ -383,7 +383,7 @@ function mount(app, deps, base) {
       L.push('', 'VALIDAÇÃO (carga × RM)', `  ${'TABELA'.padEnd(32)} ${'ORIGEM'.padEnd(28)} ${'CARGA'.padStart(8)} ${'NÃO SUBIU'.padStart(10)} ${'% NO RM'.padStart(8)}`);
       const folha = validation.filter((v) => v.folha && !v.error);
       if (folha.length) {
-        L.push(`  ${'(Folha: NÃO SUBIU = FALTA + DIVERGE. FALTA = chave não existe no RM → TXT complementar; DIVERGE = chave existe com outro valor → DIVERGE_*.csv)'}`);
+        L.push(`  ${'(Folha: NÃO SUBIU = FALTA + DIVERGE. FALTA = chave não existe no RM → TXT complementar; DIVERGE = chave existe com outro valor → DIVERGE_*.xlsx)'}`);
         const sc = folha.find((v) => v.scope);
         if (sc) L.push(`  (Escopo: é da migração a linha do RM com ${sc.scope}. DO CLIENTE = diferença de linha lançada por outro usuário; não entra na % nem no TXT → DO_CLIENTE_*.csv)`);
       }
@@ -399,7 +399,7 @@ function mount(app, deps, base) {
           }
           if (v.fv) {
             const x = v.fv; const wrap = x.db === 'oracle' ? 'BEGIN … COMMIT; END;' : 'SET XACT_ABORT ON; BEGIN TRAN; … COMMIT;';
-            L.push(`  ${''.padEnd(32)} FÓRMULA VISUAL (${F.RM_DBS[x.db]}; corrige no RM: ${x.fields.join(', ')}): ${x.rows} UPDATE(s) na coluna FORMULA_VISUAL do DIVERGE_*.csv${x.skipped ? ` · ${x.skipped} NÃO GERADA(S) (valor não reconhecido: corrigir à mão)` : ''}`);
+            L.push(`  ${''.padEnd(32)} FÓRMULA VISUAL (${F.RM_DBS[x.db]}; corrige no RM: ${x.fields.join(', ')}): ${x.rows} UPDATE(s) na aba “Fórmula Visual” do DIVERGE_*.xlsx${x.skipped ? ` · ${x.skipped} NÃO GERADA(S) (valor não reconhecido: corrigir à mão)` : ''}`);
             if (x.byColigada.length > 1) for (const c of x.byColigada) L.push(`  ${''.padEnd(32)}   coligada ${c.coligada}: ${c.rows} UPDATE(s)`);
             if (x.rows) L.push(`  ${''.padEnd(32)}   Rodar por coligada dentro de ${wrap} — cada UPDATE pega 1 linha e só se o RM ainda estiver como na cópia; senão nada é gravado.`);
           }

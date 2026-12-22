@@ -15,12 +15,55 @@
 // rmSql: só as colunas do RM dos campos (a extração traz exatamente o que a comparação usa) e o filtro da coligada. Campos a mais
 // da base (regras) entram na consulta na hora de Conferir (api.js, folha.withExtra + folha.rmSqlOf).
 'use strict';
-const { rmSqlOf } = require('./folha');
+const { rmSqlOf, cleanChecks } = require('./folha');
 
 const K = { key: true };
 const CHAVE = [['CODCOLIGADA', 'CODCOLIGADA', 'int', K], ['CHAPA', 'CHAPA', 'text', K]];
 
 const MODEL = [
+  // PFUNC: o cadastro do funcionário (só a tabela PFUNC; nome, CPF e nascimento ficam na PPESSOA). Contadores que o RM recalcula
+  // (dependentes) e o salário vêm desligados ou só comparados; as "regras" abaixo conferem a coerência do cadastro no RM.
+  // Colunas da carga = nomes do layout padrão de importação de funcionários do RM. Sinalizadores (0/1) como 'num': vazio = 0.
+  { table: 'PFUNC', title: 'Funcionários', source: 'ZMIGRA_PFUNC',
+    fields: [...CHAVE, ['NOME', 'NOME', 'text'], ['CODFILIAL', 'Código identificador da filial', 'int'], ['CODSITUACAO', 'Código de Situação', 'text'],
+      ['CODTIPO', 'Código do Tipo do Funcionário', 'text'], ['CODRECEBIMENTO', 'Código de Recebimento', 'text'], ['CODSECAO', 'Código da Seção', 'text'],
+      ['CODFUNCAO', 'Código da Função', 'text'], ['CODSINDICATO', 'Código do Sindicato', 'text'], ['CODHORARIO', 'Código do Horário', 'text'],
+      ['SALARIO', 'Salário (Formato 999999999999,99)', 'num'], ['DATAADMISSAO', 'Data de Admissão', 'date'], ['TIPOADMISSAO', 'Tipo de Admissão', 'text'],
+      ['SITUACAOFGTS', 'Situação de FGTS (1-Optante 2-Não Optante)', 'text'], ['DTOPCAOFGTS', 'Data de Opção de FGTS', 'date'],
+      ['TEMPRAZOCONTR', 'Contrato tem Prazo Determinado (0-Não 1-Sim)', 'num'], ['FIMPRAZOCONTR', 'Fim do Prazo do Contrato', 'date'],
+      ['TIPOCONTRATOPRAZO', 'Tipo do Contrato com prazo', 'text'], ['TIPOCONTPRAZODETERMINADO', 'Tipo de contrato do prazo determinado', 'num'],
+      ['DATADEMISSAO', 'Data de Demissão', 'date'], ['TIPODEMISSAO', 'Tipo de Demissão', 'text'], ['MOTIVODEMISSAO', 'Motivo de Demissão', 'text'],
+      ['DTPAGTORESCISAO', 'Data de Pagamento da Rescisão', 'date'], ['TEMAVISOPREVIO', 'Tem Aviso Prévio (0-Não 1-Sim)', 'num'],
+      ['SITUACAORAIS', 'Situação RAIS', 'text'], ['VINCULORAIS', 'Vínculo RAIS', 'text'], ['APOSENTADO', 'Aposentado (0-Não 1-Sim)', 'num'],
+      ['CODBANCOPAGTO', 'Cód Banco de Pagamento', 'text'], ['CODAGENCIAPAGTO', 'Cód Agência Pagamento', 'text'], ['CONTAPAGAMENTO', 'Conta de Pagamento', 'text'],
+      ['PISPASEP', 'PIS/PASEP', 'text'], ['NRODEPIRRF', 'Número de Dependentes de IRRF', 'num', { mode: 'ignorar' }],
+      ['NRODEPSALFAM', 'Número de Dependentes de Salário Família', 'num', { mode: 'ignorar' }]],
+    // Regras gerais do RM / eSocial (nenhuma decisão de cliente). Conferidas no RM e na carga: ver folha.js (ERRO DA CARGA × OBSERVAÇÃO).
+    checks: [
+      { label: 'Sem nome', when: [['vazio', 'NOME']] },
+      { label: 'Sem filial', when: [['vazio', 'CODFILIAL']] },
+      { label: 'Sem situação', when: [['vazio', 'CODSITUACAO']] },
+      { label: 'Sem tipo de funcionário', when: [['vazio', 'CODTIPO']] },
+      { label: 'Sem código de recebimento', when: [['vazio', 'CODRECEBIMENTO']] },
+      { label: 'Sem seção', when: [['vazio', 'CODSECAO']] },
+      { label: 'Sem função', when: [['vazio', 'CODFUNCAO']] },
+      { label: 'Sem sindicato', when: [['vazio', 'CODSINDICATO']] },
+      { label: 'Sem horário', when: [['vazio', 'CODHORARIO']] },
+      { label: 'Sem data de admissão', when: [['vazio', 'DATAADMISSAO']] },
+      { label: 'Demitido (situação D) sem data de demissão', when: [['igual', 'CODSITUACAO', 'D'], ['vazio', 'DATADEMISSAO']] },
+      { label: 'Data de demissão com situação diferente de D', when: [['preenchido', 'DATADEMISSAO'], ['diferente', 'CODSITUACAO', 'D']] },
+      { label: 'Data de demissão sem tipo de demissão', when: [['preenchido', 'DATADEMISSAO'], ['vazio', 'TIPODEMISSAO']] },
+      { label: 'Demissão antes da admissão', when: [['antes', 'DATADEMISSAO', 'DATAADMISSAO']] },
+      { label: 'Prazo determinado sem data fim do contrato', when: [['igual', 'TEMPRAZOCONTR', 1], ['vazio', 'FIMPRAZOCONTR']] },
+      { label: 'Prazo determinado sem tipo de contrato com prazo', when: [['igual', 'TEMPRAZOCONTR', 1], ['vazio', 'TIPOCONTRATOPRAZO']] },
+      { label: 'Data fim do contrato sem marcar prazo determinado', when: [['preenchido', 'FIMPRAZOCONTR'], ['diferente', 'TEMPRAZOCONTR', 1]] },
+      { label: 'Fim do contrato antes da admissão', when: [['antes', 'FIMPRAZOCONTR', 'DATAADMISSAO']] },
+      { label: 'Estagiário ou aprendiz sem prazo determinado (o eSocial exige)', when: [['em', 'CODTIPO', ['T', 'Z']], ['diferente', 'TEMPRAZOCONTR', 1]] },
+      { label: 'Optante do FGTS sem data de opção', when: [['igual', 'SITUACAOFGTS', '1'], ['vazio', 'DTOPCAOFGTS']] },
+      { label: 'Banco de pagamento incompleto (banco, agência e conta)', when: [['incompleto', ['CODBANCOPAGTO', 'CODAGENCIAPAGTO', 'CONTAPAGAMENTO']]] },
+      { label: 'Salário zerado em funcionário não demitido', when: [['diferente', 'CODSITUACAO', 'D'], ['zerado', 'SALARIO']] },
+    ],
+    txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }] },
   { table: 'PFDEPEND', title: 'Dependentes', source: 'ZMIGRA_PFDEPEND',
     fields: [...CHAVE, ['NRODEPEND', 'Nº do Dependente', 'int', K], ['NOME', 'Nome do Dependente', 'text'], ['CPF', 'CPF do Dependente', 'text', { mode: 'ignorar' }], ['DTNASCIMENTO', 'Data de Nasc. Do Dependente', 'date', { mode: 'ignorar' }]],
     txtOrder: [{ col: 'CODCOLIGADA' }, { col: 'CHAPA' }, { col: 'Nº do Dependente' }] },
@@ -78,7 +121,8 @@ function fieldOf([rm, src, kind, opt = {}]) {
 const TABLES = MODEL.map((m) => {
   const fields = m.fields.map(fieldOf);
   const rmSql = rmSqlOf(m.table, fields);
-  return { table: m.table, title: m.title, rmSql, validations: [{ label: m.table, source: m.source, folha: true }], folha: { table: m.table, source: m.source, fields, txtOrder: m.txtOrder } };
+  const checks = m.checks ? cleanChecks(m.table, fields, m.checks) : undefined;
+  return { table: m.table, title: m.title, rmSql, validations: [{ label: m.table, source: m.source, folha: true }], folha: { table: m.table, source: m.source, fields, txtOrder: m.txtOrder, ...(checks ? { checks } : {}) } };
 });
 
 const COMPLEMENT = []; // a Folha gera o complemento das próprias linhas da carga (folha.js), não de TXT + chaves

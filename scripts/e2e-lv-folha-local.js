@@ -135,11 +135,13 @@ function values(f, r, coligada, bump = false) {
       // sem data na chave (dependentes) não há "outro mês": a linha da pessoa 4 é a mesma nos dois lados e está no RM
       const t = sys.tables.find((x) => x.table === v.label).folha;
       const dated = t.fields.some((f) => f.key && (f.kind === 'date' || f.rm === 'ANOCOMP'));
-      assert.deepEqual([v.carga, v.falta, v.diverge, v.cliente, v.clienteFalta, v.clienteDiverge, v.missing], dated ? [8, 2, 3, 2, 1, 1, 5] : [8, 1, 3, 2, 1, 1, 4], v.label);
+      // chave só da pessoa (PFUNC): a pessoa 3 está no RM (linha do cliente, igual à carga) → não falta
+      const person = !t.fields.some((f) => f.key && !['CODCOLIGADA', 'CHAPA'].includes(f.rm));
+      assert.deepEqual([v.carga, v.falta, v.diverge, v.cliente, v.clienteFalta, v.clienteDiverge, v.missing], dated ? [8, 2, 3, 2, 1, 1, 5] : person ? [8, 1, 3, 1, 0, 1, 4] : [8, 1, 3, 2, 1, 1, 4], v.label);
       assert.deepEqual(v.byColigada, [{ coligada: 1, carga: 8, missing: v.missing, falta: v.falta, diverge: 3, cliente: v.cliente }], v.label);
       assert.equal(chapas(v.files.falta), dated ? '00004,00006' : '00006', v.label);
       assert.equal(chapas(v.files.diverge), '00002,00007,00008', v.label);
-      assert.equal(chapas(v.files.cliente), '00003,00005', v.label);
+      assert.equal(chapas(v.files.cliente), person ? '00005' : '00003,00005', v.label);
       const txt = fs.readFileSync(v.files.txt[0].file, 'utf8');
       assert.ok(!/00003|00005/.test(txt), `${v.label}: linha do cliente não vai ao TXT`);
       const cl = fs.readFileSync(v.files.cliente, 'utf8').trim().split('\r\n'); const n = cl[0].split(';').length;
@@ -150,7 +152,85 @@ function values(f, r, coligada, bump = false) {
     const alt = async (name, scope) => (await val(name, { coligadas: [1] }, {}, F.cleanRules({ scope }, sys.tables))).find((v) => v.label === 'PFFINANC');
     assert.deepEqual([(await alt('nao', [{ field: 'RECCREATEDBY', op: 'nao', values: ['RH.ANA'] }])).cliente, (await alt('prefixo', [{ field: 'RECCREATEDBY', op: 'prefixo', values: ['migra.'] }])).cliente], [2, 2]);
     // sem escopo: os totais de sempre (a soma não muda, só a classificação)
-    for (const v of await val('sem-escopo', { coligadas: [1] })) assert.deepEqual([v.falta, v.diverge, v.cliente], [v.label === 'PFDEPEND' ? 2 : 3, 4, undefined], v.label);
+    for (const v of await val('sem-escopo', { coligadas: [1] })) assert.deepEqual([v.falta, v.diverge, v.cliente], [v.label === 'PFDEPEND' ? 2 : v.label === 'PFUNC' ? 1 : 3, 4, undefined], v.label);
+
+    // ---- ajuste de data (PFFINANC.DTPAGTO pela tabela de apoio ZTESTE_AJUSTE) ----
+    // Carga: 4 linhas com a data provisória 30/11/2026 e uma 5ª sem ajuste. Tabela de apoio: chave + provisória + correta 04/12/2026
+    // (+ uma coluna de texto qualquer). RM: A ajustada (correta) · B pendente (provisória) · C outra data (DIVERGE) · D não está no RM.
+    {
+      const fin = sys.tables.find((x) => x.table === 'PFFINANC').folha;
+      const row = (chapa, dt, side) => fin.fields.map((f) => {
+        if (f.rm === 'CODCOLIGADA') return '1'; if (f.rm === 'CHAPA') return chapa; if (f.rm === 'ANOCOMP') return '2026'; if (f.rm === 'MESCOMP') return '11';
+        if (f.rm === 'NROPERIODO') return '2'; if (f.rm === 'CODEVENTO') return '0001';
+        if (f.kind === 'date') return side === 'rm' ? `${dt.slice(4)}-${dt.slice(2, 4)}-${dt.slice(0, 2)}T00:00:00-03:00` : dt;
+        return side === 'rm' ? '10.5' : '10,5';
+      });
+      const file = path.join(tmp, 'PFFINANC-ajuste.json');
+      fs.writeFileSync(file, JSON.stringify({ columns: fin.fields.map((f) => f.rm), rows: [row('A', '04122026', 'rm'), row('B', '30112026', 'rm'), row('C', '15122026', 'rm'), row('E', '01102026', 'rm')] }));
+      await SQLM.replace(core, conn, '', { table: 'PFFINANC', rowsFile: file, allowed: ['PFFINANC'] }, ctx);
+      await run(conn, `DELETE dbo.${q(fin.source)}; ALTER TABLE dbo.${q(fin.source)} DROP COLUMN [Obs extra]`); // lote à parte: o INSERT é compilado com a tabela nova
+      await run(conn, `INSERT dbo.${q(fin.source)} VALUES ${['A', 'B', 'C', 'D'].map((c) => `(${row(c, '30112026', 'z').map(lit).join(', ')})`).join(', ')}, (${row('E', '01102026', 'z').map(lit).join(', ')});
+        CREATE TABLE dbo.ZTESTE_AJUSTE (CODCOLIGADA INT, CHAPA VARCHAR(16), ANOCOMP INT, MESCOMP INT, NROPERIODO INT, CODEVENTO VARCHAR(10), DTPAGTO_FICTICIA DATE, DTPAGTO_ORIGEM DATE, FORMULA_VISUAL VARCHAR(100));
+        INSERT dbo.ZTESTE_AJUSTE VALUES ${['A', 'B', 'C', 'D'].map((c) => `(1, '${c}', 2026, 11, 2, '0001', '20261130', '20261204', 'UPDATE ${c}')`).join(', ')}`);
+      const fixRules = F.cleanRules({ tables: { PFFINANC: { dateFix: { field: 'DTPAGTO', table: 'ZTESTE_AJUSTE', wrong: 'DTPAGTO_FICTICIA', right: 'DTPAGTO_ORIGEM' } } } }, sys.tables);
+      const dir = path.join(tmp, 'ajuste'); fs.mkdirSync(dir);
+      const [v] = await SQLM.validate(core, conn, '', { items: [{ label: 'PFFINANC', source: fin.source, folha: fin, rules: fixRules, dir }], coligadas: [1] }, { progress: () => {} });
+      assert.equal(v.error, undefined, v.error);
+      assert.deepEqual([v.carga, v.falta, v.diverge], [5, 1, 1], 'D falta; C diverge; A (ajustada) e B (pendente) estão no RM');
+      assert.deepEqual([v.dateFix.total, v.dateFix.ajustado, v.dateFix.pendente, v.dateFix.outra, v.dateFix.falta, v.dateFix.dupKeys], [4, 1, 1, 1, 1, 0]);
+      const aj = fs.readFileSync(v.files.ajuste, 'utf8').trim().split('\r\n');
+      assert.equal(aj.length, 4, 'cabeçalho + B, C e D (A está ajustada)');
+      assert.match(aj[0], /SITUACAO;RM DTPAGTO;CODCOLIGADA;CHAPA;.*FORMULA_VISUAL$/);
+      assert.ok(aj.some((l) => /^PENDENTE.*;B;.*UPDATE B$/.test(l)) && aj.some((l) => /^OUTRA DATA.*;C;/.test(l)) && aj.some((l) => /^NÃO ESTÁ NO RM.*;D;/.test(l)), aj.join('\n'));
+      assert.match(fs.readFileSync(v.files.diverge, 'utf8'), /;C;[^\r]*;DTPAGTO;/, 'C diverge em DTPAGTO');
+      // tabela de apoio sem uma coluna da chave: avisa e compara como antes (B e C divergem, A também: RM ≠ carga)
+      await run(conn, 'ALTER TABLE dbo.ZTESTE_AJUSTE DROP COLUMN CODEVENTO');
+      const dir2 = path.join(tmp, 'ajuste2'); fs.mkdirSync(dir2);
+      const [w] = await SQLM.validate(core, conn, '', { items: [{ label: 'PFFINANC', source: fin.source, folha: fin, rules: fixRules, dir: dir2 }], coligadas: [1] }, { progress: () => {} });
+      assert.ok(w.warnings.some((x) => /ajuste de data não aplicado.*CODEVENTO/.test(x)), w.warnings.join('|'));
+      assert.deepEqual([w.falta, w.diverge, w.dateFix], [1, 2, undefined], 'sem ajuste: A e C divergem (B está igual à carga)');
+    }
+
+    // ---- regras de importação (PFUNC) ----
+    // Pessoas: P1 tudo certo · P2 demitido sem data no RM, com data na carga (ERRO DA CARGA) · P3 demitido sem data nos dois (OBSERVAÇÃO)
+    // · P4 estagiário sem prazo nos dois (OBSERVAÇÃO) e sem seção só no RM (ERRO) · P5 só na carga (FALTA: regras não conferem)
+    {
+      const pf = sys.tables.find((x) => x.table === 'PFUNC').folha;
+      const base = { NOME: 'Fulano', CODFILIAL: '1', CODSITUACAO: 'A', CODTIPO: 'N', CODRECEBIMENTO: 'M', CODSECAO: '01', CODFUNCAO: '001', CODSINDICATO: '001', CODHORARIO: '001',
+        SALARIO: '1000.5', DATAADMISSAO: '01012020', SITUACAOFGTS: '1', DTOPCAOFGTS: '01012020', TEMPRAZOCONTR: '0' };
+      const people = {
+        P1: [{}, {}], P2: [{ CODSITUACAO: 'D' }, { CODSITUACAO: 'D', DATADEMISSAO: '10102024', TIPODEMISSAO: '2' }], P3: [{ CODSITUACAO: 'D' }, { CODSITUACAO: 'D' }],
+        P4: [{ CODTIPO: 'T', CODSECAO: null }, { CODTIPO: 'T' }], P5: [null, {}],
+      };
+      const val1 = (f, o, side) => {
+        if (f.rm === 'CODCOLIGADA') return '1';
+        const x = Object.hasOwn(o, f.rm) ? o[f.rm] : base[f.rm];
+        if (x === undefined || x === null) return null;
+        if (f.kind === 'date') return side === 'rm' ? `${x.slice(4)}-${x.slice(2, 4)}-${x.slice(0, 2)}T00:00:00-03:00` : x;
+        return f.kind === 'num' && side === 'z' ? x.replace('.', ',') : x;
+      };
+      const rows = (side) => Object.entries(people).filter(([, p]) => p[side === 'rm' ? 0 : 1]).map(([ch, p]) => pf.fields.map((f) => (f.rm === 'CHAPA' ? ch : val1(f, p[side === 'rm' ? 0 : 1], side))));
+      const file = path.join(tmp, 'PFUNC-regras.json');
+      fs.writeFileSync(file, JSON.stringify({ columns: pf.fields.map((f) => f.rm), rows: rows('rm') }));
+      await SQLM.replace(core, conn, '', { table: 'PFUNC', rowsFile: file, allowed: ['PFUNC'] }, ctx);
+      await run(conn, `DELETE dbo.${q(pf.source)}; ALTER TABLE dbo.${q(pf.source)} DROP COLUMN [Obs extra]`);
+      await run(conn, `INSERT dbo.${q(pf.source)} VALUES ${rows('z').map((r) => `(${r.map(lit).join(', ')})`).join(', ')}`);
+      const dir = path.join(tmp, 'regras'); fs.mkdirSync(dir);
+      const [v] = await SQLM.validate(core, conn, '', { items: [{ label: 'PFUNC', source: pf.source, folha: pf, rules: { tables: {} }, dir }], coligadas: [1] }, { progress: () => {} });
+      assert.equal(v.error, undefined, v.error);
+      assert.equal(v.falta, 1, 'P5 falta');
+      const lines = fs.readFileSync(v.files.regras, 'utf8').replace(/^\uFEFF/, '').trim().split('\r\n');
+      const got = lines.slice(1).map((l) => l.split(';').slice(1, 4).join('|')).sort();
+      assert.deepEqual(got, [
+        'P2|Data de demissão sem tipo de demissão|OBSERVAÇÃO: já veio assim na carga',
+        'P2|Demitido (situação D) sem data de demissão|ERRO DA CARGA',
+        'P3|Demitido (situação D) sem data de demissão|OBSERVAÇÃO: já veio assim na carga',
+        'P4|Estagiário ou aprendiz sem prazo determinado (o eSocial exige)|OBSERVAÇÃO: já veio assim na carga',
+        'P4|Sem seção|ERRO DA CARGA',
+      ].filter((x) => !x.startsWith('P2|Data')).sort(), lines.join('\n'));
+      assert.deepEqual([v.checks.erros, v.checks.observacoes], [2, 2]);
+      assert.equal(lines[0].replace(/^\uFEFF/, ''), 'CODCOLIGADA;CHAPA;REGRA;SITUACAO;NO RM;NA CARGA');
+    }
     // muitas faltas com linha larga: nenhuma pode se perder na leitura (o driver do Windows descarta linhas com a leitura pausada)
     const big = sys.tables.find((t) => t.table === 'PFUFERIASPER').folha; const chapa = q(big.fields.find((f) => f.rm === 'CHAPA').src);
     await run(conn, `ALTER TABLE dbo.${q(big.source)} ADD [Larga] NVARCHAR(4000) NULL`);
@@ -158,7 +238,7 @@ function values(f, r, coligada, bump = false) {
     const bg = (await val('volume', { coligadas: [1] })).find((v) => v.label === 'PFUFERIASPER');
     assert.equal(bg.falta, 5003, 'nenhuma linha perdida na leitura');
     assert.equal(fs.readFileSync(bg.files.falta, 'utf8').trim().split('\r\n').length, 5004); assert.equal(fs.readFileSync(bg.files.txt[0].file, 'utf8').trim().split('\r\n').length, 5003);
-    console.log(`e2e Validação de Carga (Folha): OK — ${sys.tables.length} tabelas: FALTA × DIVERGE, TXT por coligada, RM vazio, campo a mais e escopo da migração`);
+    console.log(`e2e Validação de Carga (Folha): OK — ${sys.tables.length} tabelas: FALTA × DIVERGE, TXT por coligada, RM vazio, campo a mais, escopo da migração, ajuste de data e regras da PFUNC`);
   } finally {
     await run(master, `ALTER DATABASE [${DB}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${DB}]`).catch(() => {});
     fs.rmSync(tmp, { recursive: true, force: true });

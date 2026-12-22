@@ -185,6 +185,20 @@
               h('button', { class: 'lv-link', type: 'button', onclick: () => { ex.splice(i, 1); drawEx(); } }, 'remover'));
           }), ex.length < 5 ? h('button', { class: 'lv-link', type: 'button', onclick: () => { ex.push({ field: (t.fields.find((f) => !f.key) || t.fields[1]).rm, values: '' }); drawEx(); } }, '+ ignorar linhas…') : null);
         };
+        // Ajuste de data: tabela de apoio da base com a chave (nomes do RM) + coluna da data provisória + coluna da data correta
+        const fixHost = h('div', { class: 'lv-excl' });
+        const dateFields = () => allFields().filter((f) => !f.key && f.kind === 'date');
+        const drawFix = () => {
+          const fx = tr.dateFix;
+          if (!fx) { fixHost.replaceChildren(dateFields().length ? h('button', { class: 'lv-link', type: 'button', title: 'Quando a carga subiu com uma data provisória e uma tabela da base guarda, por chave, a data provisória e a correta', onclick: () => { tr.dateFix = { field: dateFields()[0].rm, table: '', wrong: '', right: '' }; drawFix(); } }, '+ ajuste de data…') : ''); return; }
+          const fsel = h('select', null, dateFields().map((f) => h('option', { value: f.rm, selected: f.rm === fx.field }, f.rm)));
+          const inp = (k, ph, w) => { const i = h('input', { type: 'text', class: 'mono', value: fx[k] || '', placeholder: ph, maxlength: 128, style: `width:${w}` }); i.oninput = () => { fx[k] = i.value; }; return i; };
+          fsel.onchange = () => { fx.field = fsel.value; };
+          fixHost.replaceChildren(h('div', { class: 'lv-excl-row' }, h('span', { class: 'small muted' }, 'Ajuste de data:'), fsel, h('span', { class: 'small muted' }, 'pela tabela'), inp('table', 'tabela de apoio na base', '14em'),
+            h('span', { class: 'small muted' }, 'provisória'), inp('wrong', 'coluna', '10em'), h('span', { class: 'small muted' }, 'correta'), inp('right', 'coluna', '10em'),
+            h('button', { class: 'lv-link', type: 'button', onclick: () => { delete tr.dateFix; drawFix(); } }, 'remover')),
+          h('p', { class: 'muted small' }, 'A tabela de apoio precisa das colunas da chave com os nomes do RM. No RM: data correta = ajustada; data provisória = pendente (não conta como DIVERGE); outra data = DIVERGE. Só leitura: nada é alterado no RM.'));
+        };
         const fieldsHost = h('div', { class: 'lv-fields' });
         const drawFields = () => fieldsHost.replaceChildren(...allFields().filter((f) => !f.key || f.modes.length > 1).map(fieldCtl));
         // + campo: colunas da carga que o modelo não usa (lidas da base, só leitura), com sugestão de coluna do RM e tipo.
@@ -218,10 +232,10 @@
           if (!ctx.connectionId) throw new Error('Escolha a conexão da base de migração (passo 1).');
           return showFolhaSql(t.table, { ...ctx, database: dbOf() }, work, scope);
         }, '…') }, 'Ver SQL');
-        drawFields(); drawEx();
+        drawFields(); drawEx(); drawFix();
         return h('div', { class: 'lv-rule' },
           h('div', { class: 'lv-rule-head' }, h('span', { class: 'mono lv-strong' }, t.table), h('span', { class: 'muted small' }, `${t.title} · chave ${keys.map((f) => f.rm).join(' + ')}`), h('span', { class: 'lv-rule-tools' }, extra.length < 15 ? addBtn : null, sqlBtn)),
-          fieldsHost, addHost, exHost);
+          fieldsHost, addHost, exHost, fixHost);
       });
       const save = h('button', { class: 'btn primary sm', type: 'button' }, 'Salvar regras');
       save.onclick = () => busy(save, async () => { const r = await api('PUT', `${BASE}/folha/rules`, { database: dbOf(), rules: { tables: work, scope } }); rules = r.rules; setCount(); draw(); toast('Regras salvas para esta base.', 'ok'); });
@@ -500,15 +514,24 @@
         ...(txts.length === 1 ? txts.map((t) => h('button', { class: 'btn ghost sm', title: `TXT complementar da coligada ${t.coligada}: ${N(t.rows)} linha(s) FALTA no layout do Hop`, onclick: get(t.i, `${v.label}_COL_${t.coligada}.txt`) }, 'TXT')) : []),
         dl.diverge !== null && dl.diverge !== undefined ? h('button', { class: 'btn ghost sm', title: 'Linhas DIVERGE: carga + campos divergentes + valor do RM (CSV)', onclick: get(dl.diverge, `DIVERGE_${v.label}.csv`) }, 'Diverge') : null,
         dl.cliente !== null && dl.cliente !== undefined ? h('button', { class: 'btn ghost sm', title: 'Diferenças explicadas por lançamento do cliente no RM, com o motivo e o usuário (CSV)', onclick: get(dl.cliente, `DO_CLIENTE_${v.label}.csv`) }, 'Cliente') : null,
+        dl.ajuste !== null && dl.ajuste !== undefined ? h('button', { class: 'btn ghost sm', title: 'Ajuste de data: linhas da tabela de apoio que ainda não estão com a data correta no RM (pendentes, outra data ou fora do RM), com todas as colunas da tabela de apoio (CSV)', onclick: get(dl.ajuste, `AJUSTE_${v.label}.csv`) }, 'Ajuste') : null,
+        dl.regras !== null && dl.regras !== undefined ? h('button', { class: 'btn ghost sm', title: 'Regras de importação: cada caso com a regra, se é ERRO DA CARGA ou OBSERVAÇÃO (já veio assim na carga) e os valores no RM e na carga (CSV)', onclick: get(dl.regras, `REGRAS_${v.label}.csv`) }, 'Regras') : null,
       ].filter(Boolean);
       const info = [...(v.warnings || []), ...(v.notes || [])];
       const toggle = multi ? h('button', { class: 'lv-toggle', 'aria-expanded': String(open), onclick: () => { if (open) LV.vopen.delete(key); else LV.vopen.add(key); drawJob(); } }, `${open ? '▾' : '▸'} ${byC.length} coligadas`) : null;
       const out = [h('tr', { class: `lv-row ${tone(p)}` },
         h('td', null, h('span', { class: 'mono lv-strong' }, v.label), srcLine(v),
-          v.rmEmpty || (v.rules || []).length || info.length || v.excluded ? h('div', { class: 'lv-tags' },
+          v.rmEmpty || (v.rules || []).length || info.length || v.excluded || v.dateFix || v.checks ? h('div', { class: 'lv-tags' },
             v.rmEmpty ? h('span', { class: 'lv-tag bad', title: 'O RM não tem linhas desta tabela nas coligadas escolhidas: toda a carga delas é FALTA' }, 'RM sem linhas') : null,
             (v.rules || []).length || v.excluded ? h('span', { class: 'lv-tag', title: [...(v.rules || []), v.excluded ? `${v.excluded} linha(s) da carga ignorada(s) pelas regras` : null].filter(Boolean).join('\n') }, 'regras') : null,
-            info.length ? h('span', { class: 'lv-tag warn', title: info.join('\n') }, `⚠ ${info.length}`) : null) : null,
+            info.length ? h('span', { class: 'lv-tag warn', title: info.join('\n') }, `⚠ ${info.length}`) : null,
+            v.dateFix ? (() => { const x = v.dateFix; const open = x.pendente + x.outra + x.falta;
+              return h('span', { class: `lv-tag${x.outra ? ' bad' : open ? ' warn' : ''}`, title: [`Ajuste de data (${x.field} pela ${x.table}): ${N(x.total)} linha(s) da carga`, `ajustadas ${N(x.ajustado)} · pendentes ${N(x.pendente)} (RM ainda com a data provisória) · outra data ${N(x.outra)} · fora do RM ${N(x.falta)}`,
+                ...x.byColigada.map((c) => `coligada ${c.coligada}: ajustadas ${N(c.ajustado)} · pendentes ${N(c.pendente)} · outra data ${N(c.outra)} · fora do RM ${N(c.falta)}`), 'Pendente não conta como DIVERGE: a linha subiu e só falta a data correta.'].join('\n') },
+              open ? `ajuste: ${N(x.pendente)} pendente(s)${x.outra ? ` · ${N(x.outra)} outra data` : ''}` : 'ajuste: tudo ajustado'); })() : null,
+            v.checks ? h('span', { class: `lv-tag${v.checks.erros ? ' bad' : ''}`, title: [`Regras de importação: ${v.checks.rules} conferida(s) no RM e na carga.`, 'ERRO DA CARGA = vale no RM e não na carga (a importação perdeu ou trocou o dado). OBSERVAÇÃO = já veio assim na carga (dado de origem): aparece, mas não conta como erro.',
+              ...v.checks.byRule.map((r) => `${r.label}: ${N(r.erros)} erro(s) · ${N(r.observacoes)} observação(ões)`)].join('\n') },
+            `regras: ${N(v.checks.erros)} erro(s) · ${N(v.checks.observacoes)} obs.`) : null) : null,
           toggle || v.sqlText ? h('div', { class: 'lv-row-acts' }, toggle,
             v.sqlText ? h('button', { class: 'lv-toggle', title: 'Copia as consultas FALTA e DIVERGE desta execução (USE do banco + coligadas + regras), para rodar no SSMS', onclick: () => copyText(v.sqlText, `SQL de ${v.label} copiado: cole no SSMS.`) }, '⧉ Copiar SQL') : null) : null),
         h('td', { class: 'num' }, N(v.carga)), h('td', { class: 'num' }, N((v.carga || 0) - (v.missing || 0) - (v.cliente || 0))),

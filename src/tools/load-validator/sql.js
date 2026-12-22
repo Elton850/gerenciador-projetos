@@ -131,6 +131,10 @@ async function replace(core, conn, password, { table, rowsFile, allowed, forceIn
     try {
       const req = () => new h.sql.Request(tx);
       await req().batch('SET XACT_ABORT ON;');
+      // Só substitui uma cópia desta ferramenta (todas as colunas NVARCHAR). Tabela de outro tipo com o mesmo nome (ex.: uma PFUNC
+      // de verdade ou de outro processo na base de migração) fica intacta: a extração para com erro claro.
+      const own = (await req().input('lvTable', h.sql.NVarChar(128), table).query("SELECT COUNT(*) AS n, SUM(CASE WHEN TYPE_NAME(c.user_type_id) = 'nvarchar' THEN 0 ELSE 1 END) AS other FROM sys.columns AS c WHERE c.object_id = OBJECT_ID(N'[dbo].' + QUOTENAME(@lvTable), N'U')")).recordset[0];
+      if (Number(own.n) > 0 && Number(own.other) > 0) throw new Error(`A tabela dbo.${table} já existe na base e não é uma cópia desta ferramenta (tem coluna que não é NVARCHAR). Nada foi gravado: renomeie ou use outra base.`);
       await req().batch(assertGenerated('drop', `DROP TABLE IF EXISTS [dbo].${q(table)}`));
       await req().batch(assertGenerated('create', `CREATE TABLE [dbo].${q(table)} (${defs})`));
       await load(h, req);
@@ -256,7 +260,9 @@ async function validateFolha(req, it, coligadas, canPause = false) {
   if (!zCols.length) return { ...base, error: `Tabela da carga ${src} não existe na base.` };
   const rmCols = it.rmEmpty ? [] : await columnsOf(req, rmTable);
   if (!it.rmEmpty && !rmCols.length) return { ...base, error: `A cópia do RM (dbo.${rmTable}) não existe na base: extraia a tabela do RM antes (Conferir → Extrair do RM e validar).` };
-  const b = F.build(it.folha, { zCols, rmCols, coligadas, rules: it.rules, rmEmpty: !!it.rmEmpty });
+  const fx = it.rmEmpty ? null : F.dateFixOf(it.folha, it.rules);
+  const fixCols = fx ? await columnsOf(req, checkName(fx.table, 'tabela')) : [];
+  const b = F.build(it.folha, { zCols, rmCols, coligadas, rules: it.rules, rmEmpty: !!it.rmEmpty, fixCols });
   if (b.error) return { ...base, error: b.error };
   const cargaTotal = await countOf(req, src);
   const g = (await req().query(b.sql.carga)).recordset;
@@ -315,7 +321,39 @@ async function validateFolha(req, it, coligadas, canPause = false) {
       sink('div', divergeCsv, head).write(`${r.slice(0, iCol).map(csvCell).join(';')}\r\n`);
     }, drains(), (cols) => { head = csvHead(cols.slice(0, iCol)); }, canPause);
   }
-  await closeAll(sinks); await closeAll(csinks);
+  await closeAll(sinks); await closeAll(csinks); sinks.clear();
+
+  // Ajuste de data (regra da base): situação por coligada + AJUSTE_<tabela>.csv com o que não está ajustado (linha da tabela de apoio).
+  let dateFix = null; const ajusteCsv = path.join(it.dir, `AJUSTE_${label}.csv`);
+  if (b.sql.dateFix) {
+    const by = new Map(); const tot = { ajustado: 0, pendente: 0, outra: 0, falta: 0 };
+    for (const x of (await req().query(b.sql.dateFix)).recordset) {
+      const c = int(x.c); const k = String(x.st); const n = Number(x.n);
+      const o = by.get(c) || { coligada: c, ajustado: 0, pendente: 0, outra: 0, falta: 0 }; o[k] += n; by.set(c, o); tot[k] += n;
+    }
+    const dupFix = Number((await req().query(b.sql.fixDup)).recordset[0].n);
+    let listed = 0; const nCols = b.dateFix.columns.length;
+    if (tot.pendente + tot.outra + tot.falta) {
+      await streamRows(req(), b.sql.dateFixList, (r) => { listed++; sink('fix', ajusteCsv, csvHead(b.dateFix.columns)).write(`${r.slice(0, nCols).map(csvCell).join(';')}\r\n`); }, drains(), null, canPause);
+      await closeAll(sinks); sinks.clear();
+    }
+    dateFix = { field: b.dateFix.field, table: b.dateFix.table, ...tot, total: tot.ajustado + tot.pendente + tot.outra + tot.falta, dupKeys: dupFix, listed,
+      byColigada: [...by.values()].sort((x, y) => (x.coligada ?? -1) - (y.coligada ?? -1)) };
+  }
+
+  // Regras de importação (ex.: PFUNC): REGRAS_<tabela>.csv; conta erros da carga e observações (já veio assim na carga) por regra.
+  let checks = null; const regrasCsv = path.join(it.dir, `REGRAS_${label}.csv`);
+  if (b.sql.checks) {
+    const per = new Map(b.checks.rules.map((c) => [c.id, { label: c.label, erros: 0, observacoes: 0 }]));
+    const nc = b.checks.columns.length; let erros = 0; let observacoes = 0;
+    await streamRows(req(), b.sql.checks, (r) => {
+      const isErr = Number(r[nc + 1]) === 1; const o = per.get(Number(r[nc + 2]));
+      if (isErr) { erros++; if (o) o.erros++; } else { observacoes++; if (o) o.observacoes++; }
+      sink('chk', regrasCsv, csvHead(b.checks.columns)).write(`${r.slice(0, nc).map(csvCell).join(';')}\r\n`);
+    }, drains(), null, canPause);
+    await closeAll(sinks); sinks.clear();
+    checks = { erros, observacoes, rules: b.checks.rules.length, byRule: [...per.values()].filter((x) => x.erros || x.observacoes) };
+  }
 
   const order = coligadas && coligadas.length ? coligadas : [...cargaBy.keys()].filter((c) => c !== null).sort((x, y) => x - y);
   const byColigada = order.map((c) => { const fa = faltaBy.get(c) || 0; const dv = divBy.get(c) || 0; return { coligada: c, carga: cargaBy.get(c) || 0, missing: fa + dv, falta: fa, diverge: dv, ...(b.owner ? { cliente: cliBy.get(c) || 0 } : {}) }; });
@@ -324,10 +362,13 @@ async function validateFolha(req, it, coligadas, canPause = false) {
   if (noColigada) warnings.push(`${noColigada} linha(s) FALTA sem coligada numérica na carga: ficaram só no CSV`);
   if (enclosed) warnings.push(`${enclosed} campo(s) com ";" ou aspas: foram entre aspas no TXT (confira o layout antes de importar)`);
   if (dupKeys) warnings.push(`${dupKeys} linha(s) da carga com a chave repetida (${b.keyCols.join(' + ')}): o RM guarda uma só`);
+  if (dateFix && dateFix.dupKeys) warnings.push(`${dateFix.dupKeys} chave(s) repetida(s) na ${dateFix.table}: valeu uma das linhas — confira a tabela de ajuste`);
   return { ...base, carga, cargaTotal, excluded, dupKeys, falta: faltaRows, diverge: divergeRows, missing: faltaRows + divergeRows,
     ...(b.owner ? { cliente: cli.falta + cli.diverge, clienteFalta: cli.falta, clienteDiverge: cli.diverge } : {}),
     scoped: b.scoped, rmEmpty: !!it.rmEmpty, byColigada, keyCols: b.keyCols, compared: b.compared, notes: b.notes, warnings,
-    files: { falta: faltaRows ? faltaCsv : null, diverge: divergeRows ? divergeCsv : null, cliente: cli.falta + cli.diverge ? clienteCsv : null, txt: [...txt.values()].sort((x, y) => x.coligada - y.coligada) },
+    ...(dateFix ? { dateFix } : {}), ...(checks ? { checks } : {}),
+    files: { falta: faltaRows ? faltaCsv : null, diverge: divergeRows ? divergeCsv : null, cliente: cli.falta + cli.diverge ? clienteCsv : null,
+      ajuste: dateFix && dateFix.listed ? ajusteCsv : null, regras: checks && checks.erros + checks.observacoes ? regrasCsv : null, txt: [...txt.values()].sort((x, y) => x.coligada - y.coligada) },
     file: faltaRows ? faltaCsv : null, sql: b.sql.falta, sqlDiverge: b.sql.diverge };
 }
 

@@ -63,6 +63,26 @@ function cleanExtra(t, list) {
   if (out.length > MAX_EXTRA) throw fail(`${t.table}: no máximo ${MAX_EXTRA} campos a mais.`);
   return out;
 }
+// ---------- Ajuste de data (por base) ----------
+// Quando a carga foi para o RM com uma data provisória (ex.: o RM recusa a data verdadeira na importação) e uma tabela de apoio
+// da base guarda, por chave, a data provisória e a correta. A tabela de apoio tem as colunas da chave com os nomes do RM.
+// Efeito no campo: o esperado no RM passa a ser a data correta; RM ainda com a provisória = "ajuste pendente" (não é DIVERGE);
+// outra data = DIVERGE. Contagem e lista à parte (AJUSTE_<tabela>.csv). Nada é gravado: só leitura.
+const FIX_TABLE_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+function cleanDateFix(t, def, x) {
+  if (x === undefined || x === null) return null;
+  if (typeof x !== 'object') throw fail(`${t.table}: ajuste de data inválido.`);
+  const field = String(x.field || '').trim().toUpperCase(); const table = String(x.table || '').trim();
+  const wrong = String(x.wrong || '').trim(); const right = String(x.right || '').trim();
+  if (!table && !wrong && !right) return null;
+  if (!def.fields.some((f) => f.rm === field && !f.key && f.kind === 'date')) throw fail(`${t.table}: o ajuste de data vale só para um campo de data que não é chave.`);
+  if (!FIX_TABLE_RE.test(table)) throw fail(`${t.table}: tabela de ajuste “${table || '(vazia)'}” inválida (letras, números e _; começa com letra ou _).`);
+  if (!SRC_COL_RE.test(wrong) || !SRC_COL_RE.test(right)) throw fail(`${t.table}: informe as colunas da data provisória e da data correta na tabela de ajuste.`);
+  if (normName(wrong) === normName(right)) throw fail(`${t.table}: a coluna da data provisória e a da data correta têm de ser diferentes.`);
+  return { field, table, wrong, right };
+}
+const dateFixOf = (def, rules) => { const tr = (rules && rules.tables && rules.tables[def.table]) || {}; return tr.dateFix || null; };
+
 // Modelo efetivo da tabela na base: campos do modelo + campos a mais das regras (valor, modo padrão exato).
 function withExtra(def, rules) {
   const tr = (rules && rules.tables && rules.tables[def.table]) || {};
@@ -157,6 +177,8 @@ function cleanRules(input, tables) {
       } else if (mode !== f.mode) fields[f.rm] = { mode };
     }
     if (Object.keys(fields).length) tr.fields = fields;
+    const fix = cleanDateFix(t, def, r.dateFix);
+    if (fix) tr.dateFix = fix;
     const exclude = [];
     for (const e of Array.isArray(r.exclude) ? r.exclude : []) {
       const f = def.fields.find((x) => x.rm === String(e && e.field));
@@ -181,6 +203,7 @@ function describeRules(def, rules) {
   const out = [];
   for (const e of tr.extra || []) out.push(`+ ${e.rm} × carga “${e.src}” (${KIND_LABEL[e.kind]})`);
   for (const [col, x] of Object.entries(tr.fields || {})) out.push(`${col}: ${x.mode === 'tolerancia' ? `tolerância ${String(x.tol).replace('.', ',')}` : MODE_LABEL[x.mode]}`);
+  if (tr.dateFix) out.push(`${tr.dateFix.field}: data corrigida pela ${tr.dateFix.table} (${tr.dateFix.wrong} → ${tr.dateFix.right})`);
   for (const e of tr.exclude || []) out.push(`ignora ${e.field} em ${e.values.length > 6 ? `${e.values.slice(0, 6).join(', ')}… (${e.values.length})` : e.values.join(', ')}`);
   return out;
 }
@@ -220,7 +243,48 @@ const tolLit = (t) => Number(t).toFixed(6).replace(/0+$/, '').replace(/\.$/, '')
 function eqExpr(u, a = 'Z', b = 'R') {
   const x = `${a}.${qn(u.alias)}`; const y = `${b}.${qn(u.alias)}`;
   if (u.f.kind === 'num') return `ABS(ISNULL(${x}, 0) - ISNULL(${y}, 0)) <= ${tolLit(u.mode === 'tolerancia' ? u.tol : TOL_MIN)}`;
-  return `(${x} = ${y} OR (${x} IS NULL AND ${y} IS NULL))`;
+  const eq = `(${x} = ${y} OR (${x} IS NULL AND ${y} IS NULL))`;
+  // ajuste de data: o RM ainda com a data provisória também conta como igual (é "ajuste pendente", contado à parte)
+  return u.fix ? `(${eq} OR (${a}.${qn('LV~F')} IS NOT NULL AND ${a}.${qn('LV~F')} = ${y}))` : eq;
+}
+
+// ---------- Regras de importação (modelo da tabela) ----------
+// Cada regra é uma lista de condições (todas juntas) sobre colunas do RM do modelo, conferida no RM e na carga da mesma pessoa:
+// vale no RM e NÃO na carga = ERRO DA CARGA (a importação perdeu ou trocou o dado); vale nos dois = OBSERVAÇÃO (já veio assim na
+// carga: o dado de origem, que a migração só espelha). Só para chaves que estão no RM (a que falta já é FALTA).
+// Condições: ['vazio', c] · ['preenchido', c] · ['igual', c, v] · ['diferente', c, v] (vazio conta como diferente) ·
+// ['em', c, [v…]] · ['antes', a, b] (data a < data b) · ['zerado', c] (vazio ou ≤ 0) · ['incompleto', [c…]] (uns preenchidos, outros não).
+const CHECK_OPS = new Set(['vazio', 'preenchido', 'igual', 'diferente', 'em', 'antes', 'zerado', 'incompleto']);
+const checkCols = (c) => [...new Set(c.when.flatMap((w) => (w[0] === 'incompleto' ? w[1] : w[0] === 'antes' ? [w[1], w[2]] : [w[1]])))];
+function cleanChecks(table, fields, list) {
+  return (list || []).map((c, i) => {
+    if (!c || !c.label || !Array.isArray(c.when) || !c.when.length) throw new Error(`Modelo da Folha: regra ${i + 1} de ${table} inválida`);
+    for (const w of c.when) {
+      if (!CHECK_OPS.has(w[0])) throw new Error(`Modelo da Folha: condição ${w[0]} desconhecida em ${table}`);
+      if (['igual', 'diferente'].includes(w[0]) && typeof w[2] !== 'string' && !Number.isFinite(w[2])) throw new Error(`Modelo da Folha: valor inválido em ${table}`);
+      if (w[0] === 'em' && !(Array.isArray(w[2]) && w[2].length && w[2].every((v) => typeof v === 'string'))) throw new Error(`Modelo da Folha: lista inválida em ${table}`);
+    }
+    for (const col of checkCols(c)) if (!fields.some((f) => f.rm === col)) throw new Error(`Modelo da Folha: regra “${c.label}” usa ${col}, que não está no modelo de ${table}`);
+    return { id: i + 1, label: String(c.label), when: c.when };
+  });
+}
+// Condição SQL de uma regra; v(col) = expressão normalizada da coluna (texto aparado/nulo, número, data ddmmaaaa); kind(col) = tipo.
+function checkCond(c, v, kind) {
+  const isNum = (col) => kind(col) === 'int' || kind(col) === 'num';
+  const val = (col, x) => (isNum(col) ? String(Number(x)) : lit(x));
+  const day = (col) => `TRY_CONVERT(DATE, RIGHT(${v(col)}, 4) + SUBSTRING(${v(col)}, 3, 2) + LEFT(${v(col)}, 2), 112)`;
+  const nul = (col) => (isNum(col) ? `${v(col)} IS NULL` : `${v(col)} IS NULL`);
+  return c.when.map((w) => {
+    const [op, col, x] = w;
+    if (op === 'vazio') return nul(col);
+    if (op === 'preenchido') return `${v(col)} IS NOT NULL`;
+    if (op === 'igual') return isNum(col) ? `ISNULL(${v(col)}, 0) = ${val(col, x)}` : `${v(col)} = ${val(col, x)}`;
+    if (op === 'diferente') return isNum(col) ? `ISNULL(${v(col)}, 0) <> ${val(col, x)}` : `(${v(col)} IS NULL OR ${v(col)} <> ${val(col, x)})`;
+    if (op === 'em') return `${v(col)} IN (${x.map((y) => val(col, y)).join(', ')})`;
+    if (op === 'antes') return `${day(col)} < ${day(x)}`;
+    if (op === 'zerado') return `ISNULL(${v(col)}, 0) <= 0`;
+    return `((${col.map((k) => `${v(k)} IS NULL`).join(' OR ')}) AND (${col.map((k) => `${v(k)} IS NOT NULL`).join(' OR ')}))`;
+  }).join(' AND ');
 }
 
 function assertRead(sql, what) {
@@ -234,7 +298,7 @@ function assertRead(sql, what) {
 // rmEmpty: o RM não tem linhas nas coligadas (toda a carga é FALTA, sem comparar com cópia antiga).
 // Devolve { error } ou { sql: { carga, excluded, falta, diverge, dup }, outColumns, txt, keyCols, compared, warnings, notes, scoped,
 // owner }. owner: escopo da migração ativo → FALTA e DIVERGE ganham a última coluna LV~C (1 = do cliente, 0 = da migração).
-function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEmpty = false }) {
+function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEmpty = false, fixCols = [] }) {
   const def = withExtra(model, rules);
   const Zr = resolver(zCols); const Rr = resolver(rmCols);
   const tr = (rules && rules.tables && rules.tables[def.table]) || {};
@@ -269,7 +333,9 @@ function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEm
   });
   if (lackingKey.length) return { error: `A carga ${def.source} não tem a(s) coluna(s) da chave: ${lackingKey.join(', ')}. Confira o nome no layout.` };
   const keys = used.filter((u) => u.f.key); const vals = used.filter((u) => !u.f.key);
-  if (!rmEmpty && !keys.some((u) => u.f.rm !== 'CODCOLIGADA' && u.f.rm !== 'CHAPA')) return { error: `A cópia do RM (dbo.${def.table}) não tem as colunas da chave (${def.fields.filter((f) => f.key).map((f) => f.rm).join(', ')}): extraia a tabela do RM de novo.` };
+  // chave além da pessoa (ex.: data, evento) tem de existir na cópia; tabela cuja chave é só a pessoa (PFUNC) precisa da CHAPA
+  const extraKeys = def.fields.some((f) => f.key && f.rm !== 'CODCOLIGADA' && f.rm !== 'CHAPA');
+  if (!rmEmpty && (extraKeys ? !keys.some((u) => u.f.rm !== 'CODCOLIGADA' && u.f.rm !== 'CHAPA') : !keys.some((u) => u.f.rm === 'CHAPA'))) return { error: `A cópia do RM (dbo.${def.table}) não tem as colunas da chave (${def.fields.filter((f) => f.key).map((f) => f.rm).join(', ')}): extraia a tabela do RM de novo.` };
 
   // exclusões (lado da carga; nulo nunca é excluído)
   const notExcluded = [];
@@ -280,10 +346,32 @@ function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEm
     const x = normExpr(f.kind === 'date' ? 'date' : 'text', 'exato', `Z0.${qn(z.name)}`, z.type);
     notExcluded.push(`(${x} IS NULL OR ${x} NOT IN (${e.values.map(lit).join(', ')}))`);
   }
-  const zSel = [`${colZ} AS ${qn('LV~COL')}`, ...used.map((u) => `${u.f.rm === 'CODCOLIGADA' ? colZ : normExpr(u.f.kind, u.mode, `Z0.${qn(u.z.name)}`, u.z.type)} AS ${qn(u.alias)}`)];
+  const zExpr = (u) => (u.f.rm === 'CODCOLIGADA' ? colZ : normExpr(u.f.kind, u.mode, `Z0.${qn(u.z.name)}`, u.z.type));
+  // ajuste de data (regra da base): tabela de apoio com a chave + data provisória + data correta
+  let fix = null;
+  const df = rmEmpty ? null : dateFixOf(def, rules);
+  if (df) {
+    const fu = vals.find((u) => u.f.rm === df.field && u.f.kind === 'date');
+    const Dr = resolver(fixCols);
+    const dk = keys.map((u) => ({ u, d: Dr(u.f.rm) }));
+    const w = Dr(df.wrong); const r = Dr(df.right);
+    const why = !fu ? `${df.field} não é comparado (modo “não comparar” ou coluna ausente)` : !fixCols.length ? `a tabela ${df.table} não existe na base`
+      : dk.some((x) => !x.d) ? `a tabela ${df.table} não tem a(s) coluna(s) da chave ${dk.filter((x) => !x.d).map((x) => x.u.f.rm).join(', ')}`
+        : !w || !r ? `a tabela ${df.table} não tem a coluna ${!w ? df.wrong : df.right}` : null;
+    if (why) warnings.push(`ajuste de data não aplicado: ${why}`);
+    else {
+      fu.fix = true;
+      const dKey = (x) => (x.u.f.rm === 'CODCOLIGADA' ? `TRY_CAST(D0.${qn(x.d.name)} AS INT)` : normExpr(x.u.f.kind, x.u.mode, `D0.${qn(x.d.name)}`, x.d.type));
+      const cte = `DF AS (\n  SELECT D0.*, ${dk.map((x, i) => `${dKey(x)} AS ${qn(`LV~DK${i}`)}`).join(', ')},\n    ${normExpr('date', 'exato', `D0.${qn(w.name)}`, w.type)} AS ${qn('LV~DW')}, ${normExpr('date', 'exato', `D0.${qn(r.name)}`, r.type)} AS ${qn('LV~DR')},\n`
+        + `    ROW_NUMBER() OVER (PARTITION BY ${dk.map((x) => dKey(x)).join(', ')} ORDER BY (SELECT 0)) AS ${qn('LV~DN')}\n  FROM [dbo].${qn(df.table)} AS D0\n)`;
+      fix = { u: fu, df, dk, cte, cols: fixCols.map((c) => c.name), on: (z) => [`DF.${qn('LV~DN')} = 1`, ...dk.map((x, i) => `DF.${qn(`LV~DK${i}`)} = ${z(x.u)}`)].join(' AND ') };
+      notes.push(`${df.field}: esperado no RM = ${df.right} da ${df.table} quando a chave está lá; RM ainda com ${df.wrong} = ajuste pendente (contado à parte)`);
+    }
+  }
+  const zSel = [`${colZ} AS ${qn('LV~COL')}`, ...used.map((u) => `${u.fix ? `CASE WHEN DF.${qn('LV~DR')} IS NOT NULL THEN DF.${qn('LV~DR')} ELSE ${zExpr(u)} END` : zExpr(u)} AS ${qn(u.alias)}`), ...(fix ? [`DF.${qn('LV~DW')} AS ${qn('LV~F')}`] : [])];
   const zFrom = `FROM [dbo].${qn(def.source)} AS Z0`;
   const zAll = [...zWhere, ...notExcluded];
-  const cteZ = `Z AS (\n  SELECT Z0.*,\n    ${zSel.join(',\n    ')}\n  ${zFrom}${zAll.length ? `\n  WHERE ${zAll.join('\n    AND ')}` : ''}\n)`;
+  const cteZ = `${fix ? `${fix.cte},\n` : ''}Z AS (\n  SELECT Z0.*,\n    ${zSel.join(',\n    ')}\n  ${zFrom}${fix ? `\n  LEFT JOIN DF ON ${fix.on(zExpr)}` : ''}${zAll.length ? `\n  WHERE ${zAll.join('\n    AND ')}` : ''}\n)`;
   // escopo da migração: só com todas as colunas das condições na cópia do RM (senão, compara como antes e avisa)
   let owner = null;
   if (!rmEmpty && scopeOf(rules).length) {
@@ -329,15 +417,54 @@ function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEm
       // Em conjunto (sem laço por linha — a cópia do RM não tem índice): G = combinações distintas chave+valores da carga; P = cada
       // uma × as linhas do RM com a mesma chave (junção por hash), numeradas pela quantidade de diferenças. DIVERGE = a melhor
       // linha do RM ainda difere (equivale a "não existe linha do RM com a chave e todos os valores iguais"); mostra essa linha.
-      const kv = [...keys, ...vals].map((u) => `Z.${qn(u.alias)}`).join(', ');
+      const kv = [...[...keys, ...vals].map((u) => `Z.${qn(u.alias)}`), ...(fix ? [`Z.${qn('LV~F')}`] : [])].join(', ');
       const same = (u) => (u.f.key ? `P.${qn(u.alias)} = Z.${qn(u.alias)}` : `(P.${qn(u.alias)} = Z.${qn(u.alias)} OR (P.${qn(u.alias)} IS NULL AND Z.${qn(u.alias)} IS NULL))`);
+      const sameF = fix ? [`(P.${qn('LV~F')} = Z.${qn('LV~F')} OR (P.${qn('LV~F')} IS NULL AND Z.${qn('LV~F')} IS NULL))`] : [];
       const aud = owner ? owner.cols : [];
       sql.diverge = assertRead(`WITH ${cteZ},\n${cteR},\nG AS (SELECT DISTINCT ${kv} FROM Z),\n`
         + `P AS (\n  SELECT ${kv}, RTRIM(CONCAT(${diff.join(', ')}, N'')) AS ${qn('CAMPOS DIVERGENTES')}, ${[...vals.map((u) => `R.${qn(u.raw)} AS ${qn(`RM ${u.f.rm}`)}`), ...aud.map((x) => `R.${qn(`LV~A ${x.rm}`)} AS ${qn(`RM ${x.rm}`)}`), ...(owner ? [`R.${qn('LV~M')} AS ${qn('LV~M')}`] : [])].join(', ')},\n`
         + `    ${score} AS ${qn('LV~S')}, ROW_NUMBER() OVER (PARTITION BY ${kv} ORDER BY ${owner ? `CASE WHEN ${score} = 0 THEN 0 ELSE 1 END, R.${qn('LV~M')} DESC, ` : ''}${score}) AS ${qn('LV~N')}\n  FROM G AS Z JOIN R ON ${keyEq}\n)\n`
         + `SELECT ${outSel}, P.${qn('CAMPOS DIVERGENTES')}, ${[...vals.map((u) => u.f.rm), ...aud.map((x) => x.rm)].map((c) => `P.${qn(`RM ${c}`)}`).join(', ')}, Z.${qn('LV~COL')}${owner ? `, 1 - P.${qn('LV~M')} AS ${qn('LV~C')}` : ''}\nFROM Z\n`
-        + `JOIN P ON ${[...keys, ...vals].map(same).join(' AND ')}\nWHERE P.${qn('LV~N')} = 1 AND P.${qn('LV~S')} > 0${orderBy}`, 'DIVERGE');
+        + `JOIN P ON ${[...[...keys, ...vals].map(same), ...sameF].join(' AND ')}\nWHERE P.${qn('LV~N')} = 1 AND P.${qn('LV~S')} > 0${orderBy}`, 'DIVERGE');
     } else sql.diverge = null;
+  }
+
+  // Ajuste de data: situação de cada linha da carga que está na tabela de apoio (contagem por coligada + lista do que não está ajustado)
+  if (fix) {
+    const v = fix.u; const k0 = keys[0];
+    const st = `CASE WHEN R.${qn(k0.alias)} IS NULL THEN N'falta' WHEN R.${qn(v.alias)} = Z.${qn(v.alias)} THEN N'ajustado' WHEN R.${qn(v.alias)} = Z.${qn('LV~F')} THEN N'pendente' ELSE N'outra' END`;
+    const lbl = `CASE WHEN R.${qn(k0.alias)} IS NULL THEN N'NÃO ESTÁ NO RM: importar e depois ajustar' WHEN R.${qn(v.alias)} = Z.${qn('LV~F')} THEN N'PENDENTE: o RM ainda está com a data provisória' ELSE N'OUTRA DATA NO RM: conferir' END`;
+    const from = `FROM Z\nLEFT JOIN R ON ${keyEq}`;
+    sql.dateFix = assertRead(`WITH ${cteZ},\n${cteR}\nSELECT Z.${qn('LV~COL')} AS c, ${st} AS st, COUNT_BIG(*) AS n\n${from}\nWHERE Z.${qn('LV~F')} IS NOT NULL\nGROUP BY Z.${qn('LV~COL')}, ${st}`, 'do ajuste de data');
+    sql.dateFixList = assertRead(`WITH ${cteZ},\n${cteR}\nSELECT ${lbl} AS ${qn('SITUACAO')}, R.${qn(v.raw)} AS ${qn(`RM ${v.f.rm}`)}, ${fix.cols.map((c) => `DF.${qn(c)}`).join(', ')}, Z.${qn('LV~COL')}\n${from}\n`
+      + `JOIN DF ON ${fix.on((u) => `Z.${qn(u.alias)}`)}\nWHERE Z.${qn('LV~F')} IS NOT NULL AND NOT (${st} = N'ajustado')\nORDER BY Z.${qn('LV~COL')}, ${keys.filter((u) => u.f.rm !== 'CODCOLIGADA').map((u) => `Z.${qn(u.alias)}`).join(', ')}`, 'da lista do ajuste de data');
+    sql.fixDup = assertRead(`WITH ${fix.cte}\nSELECT COUNT_BIG(*) AS n FROM DF WHERE DF.${qn('LV~DN')} = 2`, 'de chaves repetidas na tabela de ajuste');
+  }
+
+  // Regras de importação do modelo (ex.: PFUNC): conferidas no RM e na carga da mesma chave → ERRO DA CARGA × OBSERVAÇÃO
+  let checks = null;
+  if (!rmEmpty && Array.isArray(def.checks) && def.checks.length) {
+    const need = [...new Set(def.checks.flatMap(checkCols))];
+    const cm = new Map(need.map((rm, i) => { const f = def.fields.find((x) => x.rm === rm); return [rm, { f, z: Zr(f.src), r: Rr(rm), alias: `LV~X${i}` }]; }));
+    const ok = []; const skipped = [];
+    for (const c of def.checks) { const lack = checkCols(c).filter((rm) => !cm.get(rm).z || !cm.get(rm).r); if (lack.length) skipped.push(`${c.label} (falta ${lack.join(', ')} na ${lack.some((rm) => !cm.get(rm).z) ? 'carga' : 'cópia do RM'})`); else ok.push(c); }
+    if (skipped.length) warnings.push(`regra(s) não conferida(s): ${skipped.join('; ')}${skipped.some((s) => s.includes('cópia do RM')) ? ' — extraia a tabela do RM de novo' : ''}`);
+    if (ok.length) {
+      const live = [...cm.entries()].filter(([rm]) => ok.some((c) => checkCols(c).includes(rm)));
+      const kind = (rm) => cm.get(rm).f.kind;
+      const zk = [`${colZ} AS ${qn('LV~COL')}`, ...keys.map((u) => `${zExpr(u)} AS ${qn(u.alias)}`), ...live.map(([, x]) => `${normExpr(x.f.kind, 'exato', `Z0.${qn(x.z.name)}`, x.z.type)} AS ${qn(x.alias)}`)];
+      const rk = [...keys.map((u) => `${u.f.rm === 'CODCOLIGADA' ? `TRY_CAST(R0.${qn(u.r.name)} AS INT)` : normExpr(u.f.kind, u.mode, `R0.${qn(u.r.name)}`, u.r.type)} AS ${qn(u.alias)}`), ...live.map(([, x]) => `${normExpr(x.f.kind, 'exato', `R0.${qn(x.r.name)}`, x.r.type)} AS ${qn(x.alias)}`)];
+      const ctes = `ZK AS (\n  SELECT ${zk.join(',\n    ')}\n  ${zFrom}${zAll.length ? `\n  WHERE ${zAll.join('\n    AND ')}` : ''}\n),\n`
+        + `RK AS (\n  SELECT ${rk.join(',\n    ')}\n  FROM [dbo].${qn(def.table)} AS R0${cols && Rr('CODCOLIGADA') ? `\n  WHERE TRY_CAST(R0.${qn(Rr('CODCOLIGADA').name)} AS INT) IN (${cols.join(', ')})` : ''}\n),\n`
+        + `J AS (\n  SELECT Z.${qn('LV~COL')}, ${keys.map((u) => `Z.${qn(u.alias)}`).join(', ')}, ${live.map(([, x]) => `Z.${qn(x.alias)} AS ${qn(`Z${x.alias}`)}, R.${qn(x.alias)} AS ${qn(`R${x.alias}`)}`).join(', ')}\n  FROM ZK AS Z JOIN RK AS R ON ${keys.map((u) => `R.${qn(u.alias)} = Z.${qn(u.alias)}`).join(' AND ')}\n)`;
+      const show = (c, side) => `CONCAT(${checkCols(c).map((rm, i) => `${lit(`${i ? '; ' : ''}${rm}=`)}, J.${qn(`${side}${cm.get(rm).alias}`)}`).join(', ')})`;
+      const branch = (c) => {
+        const condR = checkCond(c, (rm) => `J.${qn(`R${cm.get(rm).alias}`)}`, kind); const condZ = checkCond(c, (rm) => `J.${qn(`Z${cm.get(rm).alias}`)}`, kind);
+        return `SELECT ${keys.map((u) => `J.${qn(u.alias)} AS ${qn(u.f.rm)}`).join(', ')}, ${lit(c.label)} AS ${qn('REGRA')}, CASE WHEN ${condZ} THEN N'OBSERVAÇÃO: já veio assim na carga' ELSE N'ERRO DA CARGA' END AS ${qn('SITUACAO')}, ${show(c, 'R')} AS ${qn('NO RM')}, ${show(c, 'Z')} AS ${qn('NA CARGA')}, J.${qn('LV~COL')}, CASE WHEN ${condZ} THEN 0 ELSE 1 END AS ${qn('LV~E')}, ${c.id} AS ${qn('LV~O')}\nFROM J WHERE ${condR}`;
+      };
+      sql.checks = assertRead(`WITH ${ctes}\nSELECT K.* FROM (\n${ok.map(branch).join('\nUNION ALL\n')}\n) AS K\nORDER BY K.${qn('LV~COL')}, ${keys.filter((u) => u.f.rm !== 'CODCOLIGADA').map((u) => `K.${qn(u.f.rm)}`).join(', ')}, K.${qn('LV~O')}`, 'das regras de importação');
+      checks = { rules: ok.map((c) => ({ id: c.id, label: c.label })), columns: [...keys.map((u) => u.f.rm), 'REGRA', 'SITUACAO', 'NO RM', 'NA CARGA'] };
+    }
   }
 
   // TXT: colunas da carga sem CODCOLIGADA (layout do Hop), com a conversão pelo tipo da coluna
@@ -345,7 +472,7 @@ function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEm
   const kinds = txtCols.map((c) => txtType(c.type));
   const bad = txtCols.filter((c, i) => !kinds[i]);
   const txt = { columns: txtCols.map((c) => c.name), index: txtCols.map((c) => outColumns.indexOf(c.name)), kinds, pending: bad.length ? `tipo sem conversão conferida para o TXT: ${bad.map((c) => `${c.name} (${c.type})`).join(', ')}` : null };
-  return { sql, outColumns, txt, keyCols: keys.map((u) => u.f.rm), compared: vals.map((u) => (u.mode === 'exato' ? u.f.rm : `${u.f.rm} (${u.mode === 'tolerancia' ? `±${String(u.tol).replace('.', ',')}` : MODE_LABEL[u.mode]})`)), warnings, notes, scoped: !!(zColig && cols), owner: !!owner,
+  return { sql, outColumns, txt, checks, dateFix: fix ? { field: fix.u.f.rm, table: fix.df.table, columns: ['SITUACAO', `RM ${fix.u.f.rm}`, ...fix.cols] } : null, keyCols: keys.map((u) => u.f.rm), compared: vals.map((u) => (u.mode === 'exato' ? u.f.rm : `${u.f.rm} (${u.mode === 'tolerancia' ? `±${String(u.tol).replace('.', ',')}` : MODE_LABEL[u.mode]})`)), warnings, notes, scoped: !!(zColig && cols), owner: !!owner,
     divColumns: ['CAMPOS DIVERGENTES', ...vals.map((u) => `RM ${u.f.rm}`), ...(owner ? owner.cols.map((x) => `RM ${x.rm}`) : [])] };
 }
 
@@ -391,4 +518,4 @@ function txtName(source, coligada) {
 const publicModel = (tables) => tables.filter((t) => t.folha).map((t) => ({ table: t.table, title: t.title, source: t.folha.source,
   fields: t.folha.fields.map((f) => ({ rm: f.rm, src: f.src, kind: f.kind, key: f.key, mode: f.mode, modes: modesFor(f) })) }));
 
-module.exports = { MODE_LABEL, KINDS, KIND_LABEL, MAX_EXTRA, modesFor, cleanExtra, withExtra, rmSqlOf, SCOPE_FIELDS, SCOPE_OPS, cleanScope, scopeOf, scopeCols, describeScope, cleanRules, describeRules, normName, resolver, normExpr, build, javaDouble, txtType, txtLine, txtName, publicModel };
+module.exports = { cleanChecks, checkCols, checkCond, cleanDateFix, dateFixOf, MODE_LABEL, KINDS, KIND_LABEL, MAX_EXTRA, modesFor, cleanExtra, withExtra, rmSqlOf, SCOPE_FIELDS, SCOPE_OPS, cleanScope, scopeOf, scopeCols, describeScope, cleanRules, describeRules, normName, resolver, normExpr, build, javaDouble, txtType, txtLine, txtName, publicModel };

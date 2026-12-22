@@ -151,19 +151,23 @@ function mount(app, deps, base) {
     let coligadas = null;
     if (String(b.coligadas ?? '').trim()) { try { coligadas = C.cleanParams({ coligadas: b.coligadas }).coligadas; } catch (e) { throw httpError(400, e.message); } }
     let cols;
-    try { cols = await worker(conn, 'lv-columns', { tables: [d.folha.source, d.table] }); } catch (e) { throw httpError(400, db.friendly(e)); }
+    const fx = F.dateFixOf(d.folha, rules);
+    try { cols = await worker(conn, 'lv-columns', { tables: [d.folha.source, d.table, ...(fx ? [fx.table] : [])] }); } catch (e) { throw httpError(400, db.friendly(e)); }
     const zCols = cols[d.folha.source] || [];
     const eff = F.withExtra(d.folha, rules);
     const rmCopy = (cols[d.table] || []).length > 0;
     const rmCols = rmCopy ? cols[d.table] : [...new Set([...eff.fields.map((f) => f.rm), ...F.scopeCols(rules)])].map((name) => ({ name, type: 'nvarchar' })); // a ferramenta grava tudo como texto
-    const bl = F.build(d.folha, { zCols, rmCols, coligadas, rules });
+    const bl = F.build(d.folha, { zCols, rmCols, coligadas, rules, fixCols: fx ? cols[fx.table] || [] : [] });
     if (bl.error) throw httpError(400, bl.error);
     let rmSql;
     try { rmSql = C.renderRm(rmDefOf(d, info.database, rules), { coligadas: coligadas && coligadas.length ? coligadas : [1] }); } catch (e) { throw httpError(400, e.message); }
     const head = [`-- ${d.table} (${d.title}) · carga ${d.folha.source} · base ${info.database}`, `-- chave: ${bl.keyCols.join(' + ')}`,
       `-- regras: ${F.describeRules(d.folha, rules).join('; ') || 'padrão do modelo'}`, ...(F.scopeOf(rules).length ? [`-- escopo: é da migração a linha do RM com ${F.describeScope(rules)}${bl.owner ? '; LV~C = 1 marca a linha do cliente' : ' (NÃO aplicado: ver avisos)'}`] : []), ...(rmCopy ? [] : ['-- a cópia do RM ainda não existe nesta base: colunas supostas como texto (como a ferramenta grava)'])].join('\n');
     res.json({ table: d.table, coligadas, rmCopy, keyCols: bl.keyCols, compared: bl.compared, warnings: bl.warnings, notes: bl.notes, rules: F.describeRules(d.folha, rules),
-      sql: { rm: rmSql, carga: bl.sql.carga, falta: bl.sql.falta, diverge: bl.sql.diverge }, text: [head, '', `-- 1. Consulta no RM (extração${coligadas ? '' : '; coligada de exemplo: 1'})`, rmSql, '', '-- 2. FALTA (chave não existe no RM → TXT complementar)', bl.sql.falta, '', '-- 3. DIVERGE (chave existe com outro valor → DIVERGE_*.csv)', bl.sql.diverge || '-- (sem campos de valor comparados)'].join('\n') });
+      sql: { rm: rmSql, carga: bl.sql.carga, falta: bl.sql.falta, diverge: bl.sql.diverge, dateFix: bl.sql.dateFix || null, checks: bl.sql.checks || null },
+      text: [head, '', `-- 1. Consulta no RM (extração${coligadas ? '' : '; coligada de exemplo: 1'})`, rmSql, '', '-- 2. FALTA (chave não existe no RM → TXT complementar)', bl.sql.falta, '', '-- 3. DIVERGE (chave existe com outro valor → DIVERGE_*.csv)', bl.sql.diverge || '-- (sem campos de valor comparados)',
+        ...(bl.sql.dateFix ? ['', `-- 4. AJUSTE DE DATA (${bl.dateFix.field} pela ${bl.dateFix.table}: ajustado × pendente × outra data × falta)`, bl.sql.dateFix, '', '-- 4b. Lista do que não está ajustado → AJUSTE_*.csv', bl.sql.dateFixList] : []),
+        ...(bl.sql.checks ? ['', '-- 5. REGRAS DE IMPORTAÇÃO (no RM × na carga → ERRO DA CARGA ou OBSERVAÇÃO) → REGRAS_*.csv', bl.sql.checks] : [])].join('\n') });
   });
 
   // ---------- Conexões da API do RM (senha DPAPI) ----------
@@ -347,7 +351,7 @@ function mount(app, deps, base) {
     const r = await worker(conn, 'lv-validate', { items, coligadas }, { onProgress: (done, total, inf) => { job.current = `Validando ${inf && inf.table ? inf.table : ''} (${done}/${total})`; job.updatedAt = Date.now(); } });
     for (const v of r) {
       if (v.error) job.say(`[${v.label}] validação: ${v.skipped ? '' : 'ERRO '}${v.error}`);
-      else if (v.folha) job.say(`[${v.label}] carga ${v.carga} · falta ${v.falta} · diverge ${v.diverge}${v.cliente ? ` · do cliente ${v.cliente}` : ''}${v.excluded ? ` · ${v.excluded} ignorada(s) pelas regras` : ''}${v.warnings.length ? ` · ATENÇÃO: ${v.warnings.join('; ')}` : ''}`);
+      else if (v.folha) job.say(`[${v.label}] carga ${v.carga} · falta ${v.falta} · diverge ${v.diverge}${v.cliente ? ` · do cliente ${v.cliente}` : ''}${v.excluded ? ` · ${v.excluded} ignorada(s) pelas regras` : ''}${v.dateFix ? ` · ajuste de data: ${v.dateFix.ajustado} ajustada(s), ${v.dateFix.pendente} pendente(s), ${v.dateFix.outra} com outra data, ${v.dateFix.falta} fora do RM` : ''}${v.checks ? ` · regras: ${v.checks.erros} erro(s) da carga, ${v.checks.observacoes} observação(ões)` : ''}${v.warnings.length ? ` · ATENÇÃO: ${v.warnings.join('; ')}` : ''}`);
       else job.say(`[${v.label}] carga ${v.carga} · não subiu ${v.missing}${v.byColigada ? ` · ${v.byColigada.map((b) => `col. ${b.coligada}: ${b.missing}/${b.carga}`).join(' · ')}` : ''}`);
       if (v.folha && !v.error) { const d = defs.find((x) => x.table === v.label); v.rules = d ? F.describeRules(d.folha, rules) : []; if (v.cliente !== undefined) v.scope = F.describeScope(rules); }
     }
@@ -388,6 +392,15 @@ function mount(app, deps, base) {
         if (v.folha) {
           L.push(`  ${v.label.padEnd(32)} ${v.source.padEnd(28)} ${String(v.carga).padStart(8)} ${String(v.missing).padStart(10)} ${pct(v.carga - (v.cliente || 0), v.missing).padStart(8)}   falta ${v.falta} · diverge ${v.diverge}${v.cliente !== undefined ? ` · do cliente ${v.cliente}` : ''}${v.rmEmpty ? ' (RM sem linhas nas coligadas: nada desta carga subiu — tudo é FALTA)' : ''}`);
           if (v.byColigada && v.byColigada.length > 1) for (const b of v.byColigada) L.push(`  ${''.padEnd(32)} ${`  coligada ${b.coligada}`.padEnd(28)} ${String(b.carga).padStart(8)} ${String(b.missing).padStart(10)} ${pct(b.carga - (b.cliente || 0), b.missing).padStart(8)}   falta ${b.falta} · diverge ${b.diverge}${b.cliente !== undefined ? ` · do cliente ${b.cliente}` : ''}`);
+          if (v.dateFix) {
+            const x = v.dateFix;
+            L.push(`  ${''.padEnd(32)} AJUSTE DE DATA (${x.field} pela ${x.table}): ${x.total} linha(s) da carga · ajustadas ${x.ajustado} · PENDENTES ${x.pendente} (RM ainda com a data provisória) · outra data ${x.outra} · fora do RM ${x.falta}${x.listed ? ' → AJUSTE_*.csv' : ''}`);
+            if (x.byColigada.length > 1) for (const c of x.byColigada) L.push(`  ${''.padEnd(32)}   coligada ${c.coligada}: ajustadas ${c.ajustado} · pendentes ${c.pendente} · outra data ${c.outra} · fora do RM ${c.falta}`);
+          }
+          if (v.checks) {
+            L.push(`  ${''.padEnd(32)} REGRAS DE IMPORTAÇÃO (${v.checks.rules} conferida(s)): ${v.checks.erros} ERRO(S) DA CARGA · ${v.checks.observacoes} observação(ões) — já veio assim na carga, não conta como erro${v.checks.erros + v.checks.observacoes ? ' → REGRAS_*.csv' : ''}`);
+            for (const r of v.checks.byRule) L.push(`  ${''.padEnd(32)}   ${r.label}: ${r.erros} erro(s) · ${r.observacoes} observação(ões)`);
+          }
           const extra = [v.keyCols && `chave ${v.keyCols.join('+')}`, v.excluded ? `${v.excluded} linha(s) ignorada(s) pelas regras` : null, ...(v.rules || []).map((r) => `regra: ${r}`), ...(v.notes || []), ...(v.warnings || []).map((w) => `ATENÇÃO: ${w}`)].filter(Boolean);
           for (const x of extra) L.push(`  ${''.padEnd(32)} ${x}`);
           continue;
@@ -412,7 +425,8 @@ function mount(app, deps, base) {
     for (const v of validation || []) {
       if (!v.files) continue;
       v.dl = { txt: v.files.txt.map((t) => ({ i: add(t.file, 'txt', v.label, { coligada: t.coligada, rows: t.rows }), coligada: t.coligada, rows: t.rows })),
-        falta: v.files.falta ? add(v.files.falta, 'falta', v.label) : null, diverge: v.files.diverge ? add(v.files.diverge, 'diverge', v.label) : null, cliente: v.files.cliente ? add(v.files.cliente, 'cliente', v.label) : null };
+        falta: v.files.falta ? add(v.files.falta, 'falta', v.label) : null, diverge: v.files.diverge ? add(v.files.diverge, 'diverge', v.label) : null, cliente: v.files.cliente ? add(v.files.cliente, 'cliente', v.label) : null,
+        ajuste: v.files.ajuste ? add(v.files.ajuste, 'ajuste', v.label) : null, regras: v.files.regras ? add(v.files.regras, 'regras', v.label) : null };
     }
     job.files = files;
     return files.length;

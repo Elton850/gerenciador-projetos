@@ -260,7 +260,7 @@ test('API: conexão do RM com senha DPAPI (nunca devolvida), registro na lista d
   const st = (await api('GET', `${B}/state`)).json;
   assert.equal(st.rm[0].passwordEnc, undefined);
   const fo = st.systems.find((s) => s.id === 'folha');
-  assert.deepEqual([fo.ready, fo.usesPeriods, fo.complementReady, fo.tables.length, fo.model.length], [true, false, false, 14, 14]);
+  assert.deepEqual([fo.ready, fo.usesPeriods, fo.complementReady, fo.tables.length, fo.model.length], [true, false, false, 15, 15]);
   assert.ok(fo.model.every((t) => t.fields.some((f) => f.key) && !JSON.stringify(t).includes('SELECT')), 'modelo da tela: campos e modos, sem SQL');
   assert.deepEqual([st.systems[0].usesPeriods, st.systems[0].complementReady], [true, true]);
 });
@@ -350,14 +350,14 @@ test('API: dados do RM mudaram depois da conferência → a tabela não é grava
 });
 
 // ---------- Gravação na base: em massa (bulk) com plano B (INSERT em lotes), driver simulado ----------
-function fakeDriver({ failBulk = false } = {}) {
+function fakeDriver({ failBulk = false, foreign = false } = {}) {
   const log = []; let rows = 0;
   class Transaction { async begin() { log.push('BEGIN'); } async commit() { log.push('COMMIT'); } async rollback() { log.push('ROLLBACK'); rows = 0; } }
   class Table { constructor(name) { this.name = name; this.columns = { list: [], add: (n, t, o) => this.columns.list.push({ n, t, o }) }; this.rows = []; this.rows.add = (...v) => this.rows.push(v); } }
   class Request {
     input() { return this; }
     async batch(sql) { log.push(sql.split(' (')[0]); if (/^DROP/.test(sql)) rows = 0; }
-    async query(sql) { if (/COUNT_BIG/.test(sql)) return { recordset: [{ n: rows }] }; log.push('INSERT'); rows += (sql.match(/\(@lv/g) || []).length; return {}; }
+    async query(sql) { if (/sys\.columns/.test(sql)) { return { recordset: [{ n: foreign ? 5 : 0, other: foreign ? 2 : null }] }; } if (/COUNT_BIG/.test(sql)) return { recordset: [{ n: rows }] }; log.push('INSERT'); rows += (sql.match(/\(@lv/g) || []).length; return {}; }
     async bulk(t) { log.push(`BULK ${t.name} ${t.rows.length}`); if (failBulk) throw new Error('bulk não suportado'); rows += t.rows.length; }
   }
   const h = { sql: { Transaction, Table, Request, NVarChar: (n) => ({ n }), MAX: 'MAX' }, pool: {} };
@@ -386,6 +386,11 @@ test('base: gravação em massa por padrão e plano B (lotes) quando o bulk é r
   assert.ok(!forced.log.some((x) => x.startsWith('BULK')));
   await assert.rejects(SQLM.replace(ok.core, conn, '', { table: 'SALUNO', rowsFile: file, allowed: ['SALUNO'] }, { progress: () => {}, isCancelled: () => true }), /Cancelado/);
   await assert.rejects(SQLM.replace(ok.core, conn, '', { table: 'ZMIGRA_X', rowsFile: file, allowed: ['SALUNO'] }, ctx), /fora da lista/);
+  // tabela com o mesmo nome que não é cópia da ferramenta (coluna que não é NVARCHAR): nada é apagado
+  const foreign = fakeDriver({ foreign: true });
+  await assert.rejects(SQLM.replace(foreign.core, conn, '', { table: 'SALUNO', rowsFile: file, allowed: ['SALUNO'] }, ctx), /não é uma cópia desta ferramenta/);
+  assert.ok(!foreign.log.some((l) => /^DROP/.test(l)), 'não chegou ao DROP');
+  assert.ok(foreign.log.includes('ROLLBACK'));
 });
 
 test('RM: a lista de consultas pede só as ZMV.* (leve para o RM.Host) e OutOfMemory do RM ganha orientação', async () => {
@@ -409,10 +414,10 @@ test('RM: a lista de consultas pede só as ZMV.* (leve para o RM.Host) e OutOfMe
 // Sintaxe que só existe no SQL Server: nada disso pode ir ao RM pela Folha nem pela contagem/partes (RM pode ser Oracle).
 const SQLSERVER_ONLY = /COUNT_BIG|\[|\)\s+AS\s+Q\b|CONVERT\(|\bTOP\s|ISNULL\(|GETDATE\(/i;
 
-test('Folha: 14 tabelas, modelo estruturado (chave do RM + campos), coligada filtrada e SQL do RM neutro (SQL Server/Oracle)', () => {
+test('Folha: 15 tabelas, modelo estruturado (chave do RM + campos), coligada filtrada e SQL do RM neutro (SQL Server/Oracle)', () => {
   const s = C.systemOf('folha');
   assert.equal(s.codSistema, 'P');
-  assert.deepEqual(s.tables.map((t) => t.table), ['PFDEPEND', 'PFUFERIAS', 'PFUFERIASPER', 'PFUFERIASRECIBO', 'PFUFERIASVERBAS', 'PFHSTSAL', 'PFHSTFCO', 'PFHSTSEC', 'PFHSTSIT', 'PFHSTCSD', 'PFHSTNDP', 'PFHSTAFT', 'PFPERFF', 'PFFINANC']);
+  assert.deepEqual(s.tables.map((t) => t.table), ['PFUNC', 'PFDEPEND', 'PFUFERIAS', 'PFUFERIASPER', 'PFUFERIASRECIBO', 'PFUFERIASVERBAS', 'PFHSTSAL', 'PFHSTFCO', 'PFHSTSEC', 'PFHSTSIT', 'PFHSTCSD', 'PFHSTNDP', 'PFHSTAFT', 'PFPERFF', 'PFFINANC']);
   assert.deepEqual(s.complement, []);
   const codes = s.tables.map((t) => C.consultaCode(t.table));
   assert.equal(new Set(codes).size, codes.length);
@@ -425,7 +430,8 @@ test('Folha: 14 tabelas, modelo estruturado (chave do RM + campos), coligada fil
     assert.deepEqual(cols, t.folha.fields.map((f) => f.rm), `${t.table}: o RM traz exatamente os campos comparados`);
     assert.deepEqual(t.validations.map((v) => [v.label, v.source, v.folha]), [[t.table, t.folha.source, true]]);
     assert.deepEqual(t.folha.fields.slice(0, 2).map((f) => [f.rm, f.key]), [['CODCOLIGADA', true], ['CHAPA', true]], `${t.table}: coligada e chapa são chave`);
-    assert.ok(t.folha.fields.filter((f) => f.key).length >= 3, `${t.table}: chave além de coligada/chapa (separa FALTA × DIVERGE)`);
+    // a chave do cadastro (PFUNC) é a própria pessoa; nas outras, há chave além de coligada/chapa (separa FALTA × DIVERGE)
+    assert.ok(t.folha.fields.filter((f) => f.key).length >= (t.table === 'PFUNC' ? 2 : 3), `${t.table}: chave além de coligada/chapa (separa FALTA × DIVERGE)`);
     const col = C.partColumnOf(s, t.table);
     if (col) {
       assert.ok(cols.includes(col), `${t.table}: coluna de divisão ${col}`);
@@ -793,4 +799,46 @@ test('API: RM sem linhas e sem cópia anterior não é erro (nada a gravar; vali
   assert.deepEqual(job.result.validation.map((v) => [v.label, v.rmEmpty]), [['PFHSTSAL', true], ['PFHSTNDP', true]], 'RM sem linhas: toda a carga das duas é FALTA');
   const gi = path.join(out, 'ValidacaoCarga', '.gitignore');
   assert.ok(fs.existsSync(gi)); assert.match(fs.readFileSync(gi, 'utf8'), /^\*$/m, 'ignora tudo: dados do cliente nunca vão para um commit');
+});
+
+// ---------- Folha: PFUNC (regras de importação) e ajuste de data — regras puras, sem banco ----------
+test('folha: PFUNC no modelo, regras conferidas no RM e na carga, e ajuste de data validado', () => {
+  const FOLHA = require('../src/tools/load-validator/catalog-folha');
+  const pf = FOLHA.TABLES.find((t) => t.table === 'PFUNC');
+  assert.ok(pf && pf.folha.checks.length >= 20, 'PFUNC com regras');
+  assert.deepEqual(pf.folha.fields.filter((f) => f.key).map((f) => f.rm), ['CODCOLIGADA', 'CHAPA']);
+  assert.match(pf.rmSql, /^SELECT\n {2}CODCOLIGADA,\n {2}CHAPA,[\s\S]*\nFROM PFUNC\nWHERE CODCOLIGADA = \{\{CODCOLIGADA\}\}$/);
+  // regra mal formada no modelo é recusada ao carregar
+  const fields = pf.folha.fields;
+  assert.throws(() => F.cleanChecks('PFUNC', fields, [{ label: 'x', when: [['parecido', 'NOME']] }]), /condição parecido/);
+  assert.throws(() => F.cleanChecks('PFUNC', fields, [{ label: 'x', when: [['vazio', 'COLUNA_QUE_NAO_EXISTE']] }]), /não está no modelo/);
+  assert.throws(() => F.cleanChecks('PFUNC', fields, [{ label: 'x', when: [['em', 'CODTIPO', []]] }]), /lista inválida/);
+  // condição: valores só como literal escapado, número como número
+  const kind = (c) => fields.find((f) => f.rm === c).kind;
+  const cond = F.checkCond({ when: [['igual', 'CODSITUACAO', "D'"], ['igual', 'TEMPRAZOCONTR', 1], ['antes', 'DATADEMISSAO', 'DATAADMISSAO']] }, (c) => `X.[${c}]`, kind);
+  assert.match(cond, /X\.\[CODSITUACAO\] = N'D'''/); assert.match(cond, /ISNULL\(X\.\[TEMPRAZOCONTR\], 0\) = 1/); assert.match(cond, /TRY_CONVERT\(DATE, RIGHT\(X\.\[DATADEMISSAO\], 4\)/);
+  // ajuste de data: só campo de data que não é chave; tabela e colunas válidas e diferentes
+  const T = FOLHA.TABLES;
+  const ok = F.cleanRules({ tables: { PFFINANC: { dateFix: { field: 'dtpagto', table: 'ZAPOIO_DATA', wrong: 'DATA_PROVISORIA', right: 'DATA_CORRETA' } } } }, T);
+  assert.deepEqual(ok.tables.PFFINANC.dateFix, { field: 'DTPAGTO', table: 'ZAPOIO_DATA', wrong: 'DATA_PROVISORIA', right: 'DATA_CORRETA' });
+  assert.deepEqual(F.cleanRules({ tables: { PFFINANC: { dateFix: { field: 'DTPAGTO', table: '', wrong: '', right: '' } } } }, T), { tables: {} }, 'vazio = sem ajuste');
+  assert.throws(() => F.cleanRules({ tables: { PFFINANC: { dateFix: { field: 'VALOR', table: 'ZAPOIO', wrong: 'A', right: 'B' } } } }, T), /campo de data que não é chave/);
+  assert.throws(() => F.cleanRules({ tables: { PFFINANC: { dateFix: { field: 'DTPAGTO', table: 'Z; DROP TABLE X', wrong: 'A', right: 'B' } } } }, T), /tabela de ajuste/);
+  assert.throws(() => F.cleanRules({ tables: { PFFINANC: { dateFix: { field: 'DTPAGTO', table: 'ZAPOIO', wrong: 'Data', right: 'DATA' } } } }, T), /têm de ser diferentes/);
+  assert.match(F.describeRules({ table: 'PFFINANC' }, ok).join(), /DTPAGTO: data corrigida pela ZAPOIO_DATA/);
+  // montagem: sem a tabela de apoio na base, avisa e compara como antes (nada de consulta de ajuste)
+  const fin = T.find((t) => t.table === 'PFFINANC').folha; const nv = (a) => a.map((name) => ({ name, type: 'nvarchar' }));
+  const zCols = nv(['CODCOLIGADA', ...fin.fields.slice(1).map((f) => f.src)]); const rmCols = nv(fin.fields.map((f) => f.rm));
+  const off = F.build(fin, { zCols, rmCols, rules: ok, fixCols: [] });
+  assert.ok(off.warnings.some((w) => /ajuste de data não aplicado: a tabela ZAPOIO_DATA não existe/.test(w)));
+  assert.equal(off.sql.dateFix, undefined); assert.doesNotMatch(off.sql.diverge, /LV~F/);
+  const on = F.build(fin, { zCols, rmCols, rules: ok, fixCols: nv(['CODCOLIGADA', 'CHAPA', 'ANOCOMP', 'MESCOMP', 'NROPERIODO', 'CODEVENTO', 'DATA_PROVISORIA', 'DATA_CORRETA']) });
+  assert.deepEqual(on.warnings, []); assert.match(on.sql.diverge, /LV~F/); assert.match(on.sql.falta, /LEFT JOIN DF ON/);
+  for (const k of ['dateFix', 'dateFixList', 'fixDup']) assert.doesNotMatch(on.sql[k], /\b(INSERT|UPDATE|DELETE|DROP|ALTER|EXEC)\b/i, k);
+  // PFUNC sem uma coluna da regra na cópia do RM: a regra não é conferida e o aviso diz o que falta
+  const pfz = nv(['CODCOLIGADA', ...fields.slice(1).map((f) => f.src)]);
+  const b = F.build(pf.folha, { zCols: pfz, rmCols: nv(fields.map((f) => f.rm).filter((c) => c !== 'CODSECAO')), coligadas: [1] });
+  assert.ok(b.warnings.some((w) => /Sem seção \(falta CODSECAO na cópia do RM\)/.test(w)), b.warnings.join('|'));
+  assert.ok(b.checks.rules.length === pf.folha.checks.length - 1);
+  assert.match(b.sql.checks, /UNION ALL/); assert.doesNotMatch(b.sql.checks, /\b(INSERT|UPDATE|DELETE|DROP|ALTER|EXEC)\b/i);
 });

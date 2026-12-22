@@ -802,6 +802,40 @@ test('API: RM sem linhas e sem cópia anterior não é erro (nada a gravar; vali
 });
 
 // ---------- Folha: PFUNC (regras de importação) e ajuste de data — regras puras, sem banco ----------
+test('folha: Fórmula Visual de correção — regra, SQL só de leitura e UPDATE de 1 linha protegido', () => {
+  const FOLHA = require('../src/tools/load-validator/catalog-folha');
+  const T = FOLHA.TABLES;
+  // regra: só campo de valor comparado, e com o banco do RM escolhido
+  assert.throws(() => F.cleanRules({ tables: { PFUNC: { fields: { CHAPA: { fv: true } } } } }, T), /não corrige campo da chave/);
+  assert.throws(() => F.cleanRules({ rmDb: 'oracle', tables: { PFUNC: { fields: { NOME: { mode: 'ignorar', fv: true } } } } }, T), /não comparar/);
+  assert.throws(() => F.cleanRules({ tables: { PFUNC: { fields: { NOME: { fv: true } } } } }, T), /Escolha o banco do RM/);
+  assert.throws(() => F.cleanRules({ rmDb: 'db2', tables: {} }, T), /Banco do RM inválido/);
+  const ok = F.cleanRules({ rmDb: 'oracle', tables: { PFUNC: { fields: { FIMPRAZOCONTR: { fv: true }, TIPOCONTRATOPRAZO: { mode: 'exato', fv: true }, NOME: { mode: 'exato' } } } } }, T);
+  assert.deepEqual(ok, { rmDb: 'oracle', tables: { PFUNC: { fields: { FIMPRAZOCONTR: { fv: true }, TIPOCONTRATOPRAZO: { fv: true } } } } });
+  assert.match(F.describeRules({ table: 'PFUNC' }, ok).join('|'), /FIMPRAZOCONTR: corrigir no RM \(Fórmula Visual Oracle\)/);
+  // montagem: colunas da fórmula no fim do DIVERGE (fora do CSV), SQL continua só de leitura
+  const pf = T.find((t) => t.table === 'PFUNC').folha; const nv = (a) => a.map((name) => ({ name, type: 'nvarchar' }));
+  const zCols = nv(['CODCOLIGADA', ...pf.fields.slice(1).map((f) => f.src)]); const rmCols = nv(pf.fields.map((f) => f.rm));
+  const b = F.build(pf, { zCols, rmCols, rules: ok, coligadas: [1] });
+  assert.deepEqual(b.fv, { db: 'oracle', table: 'PFUNC', keys: [{ rm: 'CODCOLIGADA', kind: 'int' }, { rm: 'CHAPA', kind: 'text' }], fields: [{ rm: 'FIMPRAZOCONTR', kind: 'date' }, { rm: 'TIPOCONTRATOPRAZO', kind: 'text' }] });
+  assert.match(b.sql.diverge, /\[LV~Q CHAPA\][\s\S]*\[LV~QO FIMPRAZOCONTR\][\s\S]*\[LV~QN TIPOCONTRATOPRAZO\]/);
+  assert.doesNotMatch(b.sql.diverge, /\b(INSERT|UPDATE|DELETE|DROP|ALTER|EXEC)\b/i);
+  assert.equal(F.build(pf, { zCols, rmCols, rules: { tables: ok.tables }, coligadas: [1] }).fv, null, 'sem banco: sem fórmula');
+  // UPDATE: chave do RM, valor da carga, conferência do valor atual, 1 linha ou nada; ':' e '"' viram CHR
+  const row = { keys: ['1', '000001'], now: ['2004-11-23T00:00:00-03:00', 'E'], want: [null, ''], diff: new Set(['FIMPRAZOCONTR', 'TIPOCONTRATOPRAZO', 'NOME']) };
+  assert.equal(F.fvStatement(b.fv, row).text, "UPDATE PFUNC SET FIMPRAZOCONTR = NULL, TIPOCONTRATOPRAZO = NULL WHERE CODCOLIGADA = 1 AND CHAPA = '000001' AND TRUNC(FIMPRAZOCONTR) = TO_DATE('20041123', 'YYYYMMDD') AND TIPOCONTRATOPRAZO = 'E'; IF SQL%ROWCOUNT <> 1 THEN RAISE_APPLICATION_ERROR(-20001, 'PFUNC 1 000001 mudou no RM. Nada foi alterado.'); END IF;");
+  const ss = F.fvStatement({ ...b.fv, db: 'sqlserver' }, { ...row, now: ['', 'E'], want: ['05032024', "D'X:Y\"Z"] }).text;
+  assert.equal(ss, "UPDATE PFUNC SET FIMPRAZOCONTR = DATEFROMPARTS(2024, 3, 5), TIPOCONTRATOPRAZO = N'D''X' + NCHAR(58) + N'Y' + NCHAR(34) + N'Z' WHERE CODCOLIGADA = 1 AND CHAPA = N'000001' AND FIMPRAZOCONTR IS NULL AND TIPOCONTRATOPRAZO = N'E'; IF @@ROWCOUNT <> 1 THROW 50001, N'PFUNC 1 000001 mudou no RM. Nada foi alterado.', 1;");
+  assert.doesNotMatch(ss.replace(/NCHAR\(58\)/g, ''), /[:"]/); // nada de ':' nem '"' no texto da fórmula
+  assert.deepEqual(F.fvStatement(b.fv, { ...row, diff: new Set(['NOME']) }), { text: '' }, 'só campo marcado que divergiu');
+  assert.match(F.fvStatement(b.fv, { ...row, want: ['31/02/2024', 'E'] }).error, /FIMPRAZOCONTR: valor da carga não reconhecido/);
+  assert.match(F.fvStatement(b.fv, { ...row, keys: ['1', ''] }).error, /chave CHAPA/);
+  // número: vazio = 0 (como na comparação); data com hora fica exata
+  const fin = { db: 'oracle', table: 'PFFINANC', keys: [{ rm: 'CODCOLIGADA', kind: 'int' }], fields: [{ rm: 'VALOR', kind: 'num' }, { rm: 'DTPAGTO', kind: 'date' }] };
+  assert.equal(F.fvStatement(fin, { keys: ['2'], now: ['', '2018-06-27T10:30:00'], want: ['', '31032018'], diff: new Set(['VALOR', 'DTPAGTO']) }).text,
+    "UPDATE PFFINANC SET VALOR = 0, DTPAGTO = TO_DATE('20180331', 'YYYYMMDD') WHERE CODCOLIGADA = 2 AND (VALOR IS NULL OR VALOR = 0) AND DTPAGTO = TO_DATE('20180627 103000', 'YYYYMMDD HH24MISS'); IF SQL%ROWCOUNT <> 1 THEN RAISE_APPLICATION_ERROR(-20001, 'PFFINANC 2 mudou no RM. Nada foi alterado.'); END IF;");
+});
+
 test('folha: PFUNC no modelo, regras conferidas no RM e na carga, e ajuste de data validado', () => {
   const FOLHA = require('../src/tools/load-validator/catalog-folha');
   const pf = FOLHA.TABLES.find((t) => t.table === 'PFUNC');

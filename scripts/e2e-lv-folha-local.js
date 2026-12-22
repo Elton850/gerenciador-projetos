@@ -230,6 +230,30 @@ function values(f, r, coligada, bump = false) {
       ].filter((x) => !x.startsWith('P2|Data')).sort(), lines.join('\n'));
       assert.deepEqual([v.checks.erros, v.checks.observacoes], [2, 2]);
       assert.equal(lines[0].replace(/^\uFEFF/, ''), 'CODCOLIGADA;CHAPA;REGRA;SITUACAO;NO RM;NA CARGA');
+
+      // ---- Fórmula Visual (SQL Server): DATADEMISSAO e CODSECAO marcados "corrigir no RM" ----
+      // P2: RM sem data de demissão, carga com 10/10/2024 · P4: RM sem seção, carga com 01. TIPODEMISSAO (P2) diverge, mas não está marcado.
+      const fvRules = F.cleanRules({ rmDb: 'sqlserver', tables: { PFUNC: { fields: { DATADEMISSAO: { fv: true }, CODSECAO: { fv: true } } } } }, sys.tables);
+      const fdir = path.join(tmp, 'formula'); fs.mkdirSync(fdir);
+      const [w] = await SQLM.validate(core, conn, '', { items: [{ label: 'PFUNC', source: pf.source, folha: pf, rules: fvRules, dir: fdir }], coligadas: [1] }, { progress: () => {} });
+      assert.equal(w.error, undefined, w.error);
+      assert.deepEqual([w.fv.db, w.fv.rows, w.fv.skipped, w.fv.fields], ['sqlserver', 2, 0, ['CODSECAO', 'DATADEMISSAO'].filter((c) => pf.fields.some((f) => f.rm === c)).sort((x, y) => pf.fields.findIndex((f) => f.rm === x) - pf.fields.findIndex((f) => f.rm === y))]);
+      const dl = fs.readFileSync(w.files.diverge, 'utf8').replace(/^\uFEFF/, '').trim().split('\r\n');
+      assert.ok(dl[0].endsWith(';FORMULA_VISUAL'), dl[0]);
+      const fvOf = (ch) => { const l = dl.find((x) => x.split(';')[1] === ch); const m = l && l.match(/;"([^"]*)"$/); return m ? m[1] : null; };
+      assert.equal(fvOf('P2'), "UPDATE PFUNC SET DATADEMISSAO = DATEFROMPARTS(2024, 10, 10) WHERE CODCOLIGADA = 1 AND CHAPA = N'P2' AND DATADEMISSAO IS NULL; IF @@ROWCOUNT <> 1 THROW 50001, N'PFUNC 1 P2 mudou no RM. Nada foi alterado.', 1;");
+      assert.equal(fvOf('P4'), "UPDATE PFUNC SET CODSECAO = N'01' WHERE CODCOLIGADA = 1 AND CHAPA = N'P4' AND (CODSECAO IS NULL OR CODSECAO = N''); IF @@ROWCOUNT <> 1 THROW 50001, N'PFUNC 1 P4 mudou no RM. Nada foi alterado.', 1;");
+      // as fórmulas rodam num RM de verdade (tabela com tipos, num esquema à parte): corrigem; repetidas, param e desfazem tudo
+      await run(conn, 'CREATE SCHEMA rmfake'); // sozinho no lote (regra do SQL Server)
+      await run(conn, "CREATE TABLE rmfake.PFUNC (CODCOLIGADA SMALLINT, CHAPA VARCHAR(16), DATADEMISSAO DATETIME NULL, CODSECAO VARCHAR(35) NULL)");
+      await run(conn, "INSERT rmfake.PFUNC VALUES (1, 'P2', NULL, '01'), (1, 'P4', NULL, NULL)");
+      const block = (list) => `SET XACT_ABORT ON; BEGIN TRAN; ${list.map((s) => s.replace(/^UPDATE PFUNC /, 'UPDATE rmfake.PFUNC ')).join(' ')} COMMIT;`;
+      const state = async () => (await core.withPool(conn, '', (h) => new h.sql.Request(h.pool).query("SELECT CHAPA, CONVERT(CHAR(8), DATADEMISSAO, 112) AS D, CODSECAO AS S FROM rmfake.PFUNC ORDER BY CHAPA"))).recordset.map((r) => `${r.CHAPA}|${r.D}|${r.S}`);
+      await run(conn, block([fvOf('P2'), fvOf('P4')]));
+      assert.deepEqual(await state(), ['P2|20241010|01', 'P4|null|01']);
+      await run(conn, "UPDATE rmfake.PFUNC SET CODSECAO = NULL WHERE CHAPA = 'P4'"); // P4 volta; P2 já corrigida (a fórmula dela não acha mais a linha)
+      await assert.rejects(run(conn, block([fvOf('P4'), fvOf('P2')])), /PFUNC 1 P2 mudou no RM/);
+      assert.deepEqual(await state(), ['P2|20241010|01', 'P4|null|null'], 'bloco desfeito: a P4 não foi gravada');
     }
     // muitas faltas com linha larga: nenhuma pode se perder na leitura (o driver do Windows descarta linhas com a leitura pausada)
     const big = sys.tables.find((t) => t.table === 'PFUFERIASPER').folha; const chapa = q(big.fields.find((f) => f.rm === 'CHAPA').src);
@@ -238,7 +262,7 @@ function values(f, r, coligada, bump = false) {
     const bg = (await val('volume', { coligadas: [1] })).find((v) => v.label === 'PFUFERIASPER');
     assert.equal(bg.falta, 5003, 'nenhuma linha perdida na leitura');
     assert.equal(fs.readFileSync(bg.files.falta, 'utf8').trim().split('\r\n').length, 5004); assert.equal(fs.readFileSync(bg.files.txt[0].file, 'utf8').trim().split('\r\n').length, 5003);
-    console.log(`e2e Validação de Carga (Folha): OK — ${sys.tables.length} tabelas: FALTA × DIVERGE, TXT por coligada, RM vazio, campo a mais, escopo da migração, ajuste de data e regras da PFUNC`);
+    console.log(`e2e Validação de Carga (Folha): OK — ${sys.tables.length} tabelas: FALTA × DIVERGE, TXT por coligada, RM vazio, campo a mais, escopo da migração, ajuste de data, regras da PFUNC e Fórmula Visual (rodada num RM SQL Server de teste)`);
   } finally {
     await run(master, `ALTER DATABASE [${DB}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${DB}]`).catch(() => {});
     fs.rmSync(tmp, { recursive: true, force: true });

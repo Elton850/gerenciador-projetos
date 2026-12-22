@@ -152,11 +152,91 @@ function scopeCond(c, col) {
 // Consulta do RM da tabela: só as colunas dos campos (+ as do escopo da migração) + a coligada (sintaxe comum a SQL Server e Oracle).
 const rmSqlOf = (table, fields, more = []) => `SELECT\n${[...new Set([...fields.map((f) => f.rm), ...more])].map((c) => `  ${c}`).join(',\n')}\nFROM ${table}\nWHERE CODCOLIGADA = {{CODCOLIGADA}}`;
 
+// ---------- Fórmula Visual de correção (DIVERGE) ----------
+// Campo marcado "corrigir no RM" (regra da base, com o banco do RM escolhido): cada linha do DIVERGE em que ele diverge ganha, na
+// coluna FORMULA_VISUAL, um UPDATE que leva o RM ao valor da carga — só aquela linha (chave completa, com os valores do RM) e só se
+// o RM ainda estiver com o valor visto na cópia; senão o bloco para (RAISE/THROW) e nada é gravado. A ferramenta só escreve o
+// texto: quem executa é o usuário, na Fórmula Visual do RM, dentro de BEGIN … COMMIT; END; (Oracle) ou de SET XACT_ABORT ON;
+// BEGIN TRAN; … COMMIT; (SQL Server). Sem ':' nem '"' no texto (a Fórmula Visual trata ':' como parâmetro): viram CHR(58)/CHR(34).
+const RM_DBS = { oracle: 'Oracle', sqlserver: 'SQL Server' };
+const pad2 = (n) => String(n).padStart(2, '0');
+// data do RM (ISO "2024-03-05T00:00:00-03:00") ou da carga ("ddmmaaaa", "dd/mm/aaaa[ hh:mm:ss]") → partes; '' = vazia; null = inválida
+function fvDate(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/); let p;
+  if (m) p = [m[1], m[2], m[3], m[4], m[5], m[6]];
+  else if ((m = s.match(/^(\d{2})\/?(\d{2})\/?(\d{4})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$/))) p = [m[3], m[2], m[1], m[4], m[5], m[6]];
+  else return null;
+  const [y, mo, d, h, mi, se] = p.map((x) => Number(x || 0));
+  const dt = new Date(Date.UTC(y, mo - 1, d, h, mi, se));
+  if (y < 1753 || dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d || h > 23 || mi > 59 || se > 59) return null;
+  return { y, mo, d, h, mi, se, midnight: !h && !mi && !se };
+}
+const fvNum = (raw) => { const s = String(raw ?? '').trim(); if (!s) return ''; const n = Number(s.replace(',', '.')); return Number.isFinite(n) ? (Number.isInteger(n) ? String(n) : n.toFixed(6).replace(/0+$/, '').replace(/\.$/, '')) : null; };
+function fvText(db, v) {
+  const o = db === 'oracle';
+  return String(v).split(/([:"])/).filter((x) => x !== '').map((x) => (x === ':' ? (o ? 'CHR(58)' : 'NCHAR(58)') : x === '"' ? (o ? 'CHR(34)' : 'NCHAR(34)') : `${o ? '' : 'N'}'${x.replace(/'/g, "''")}'`)).join(o ? ' || ' : ' + ');
+}
+function fvDateLit(db, p) {
+  if (db === 'oracle') { const ymd = `${p.y}${pad2(p.mo)}${pad2(p.d)}`; return p.midnight ? `TO_DATE('${ymd}', 'YYYYMMDD')` : `TO_DATE('${ymd} ${pad2(p.h)}${pad2(p.mi)}${pad2(p.se)}', 'YYYYMMDD HH24MISS')`; }
+  return p.midnight ? `DATEFROMPARTS(${p.y}, ${p.mo}, ${p.d})` : `DATETIMEFROMPARTS(${p.y}, ${p.mo}, ${p.d}, ${p.h}, ${p.mi}, ${p.se}, 0)`;
+}
+// valor para o SET (carga): vazio = NULL (número: 0, como na comparação); null = valor que não dá para escrever
+function fvValue(db, f, raw) {
+  if (f.kind === 'date') { const p = fvDate(raw); return p === '' ? 'NULL' : p && fvDateLit(db, p); }
+  if (f.kind === 'int' || f.kind === 'num') { const n = fvNum(raw); return n === '' ? (f.kind === 'num' ? '0' : 'NULL') : n; }
+  const s = String(raw ?? ''); return s.trim() === '' ? 'NULL' : fvText(db, s);
+}
+// condição "o RM ainda está com este valor" (cópia do RM); key = chave (vazia não serve)
+function fvEq(db, f, raw, key) {
+  const c = f.rm;
+  if (f.kind === 'date') {
+    const p = fvDate(raw); if (p === null || (p === '' && key)) return null;
+    if (p === '') return `${c} IS NULL`;
+    return p.midnight ? `${db === 'oracle' ? `TRUNC(${c})` : `CAST(${c} AS DATE)`} = ${fvDateLit(db, p)}` : `${c} = ${fvDateLit(db, p)}`;
+  }
+  if (f.kind === 'int' || f.kind === 'num') {
+    const n = fvNum(raw); if (n === null || (n === '' && key)) return null;
+    return n === '' ? (f.kind === 'num' ? `(${c} IS NULL OR ${c} = 0)` : `${c} IS NULL`) : `${c} = ${n}`;
+  }
+  const s = String(raw ?? '');
+  if (s === '') return key ? null : db === 'oracle' ? `${c} IS NULL` : `(${c} IS NULL OR ${c} = N'')`;
+  return `${c} = ${fvText(db, s)}`;
+}
+// Uma linha do DIVERGE → { text } (UPDATE + conferência de 1 linha), { text: '' } (nenhum campo marcado divergiu) ou { error }.
+// row: keys = valores do RM na chave; now = valor do RM em cada campo marcado; want = valor da carga; diff = campos divergentes.
+function fvStatement(fv, row) {
+  const at = fv.fields.map((f, i) => i).filter((i) => row.diff.has(fv.fields[i].rm));
+  if (!at.length) return { text: '' };
+  const where = []; const set = [];
+  for (let i = 0; i < fv.keys.length; i++) {
+    const c = fvEq(fv.db, fv.keys[i], row.keys[i], true);
+    if (!c) return { error: `chave ${fv.keys[i].rm} sem valor reconhecido no RM` };
+    where.push(c);
+  }
+  for (const i of at) {
+    const f = fv.fields[i];
+    const v = fvValue(fv.db, f, row.want[i]); if (!v) return { error: `${f.rm}: valor da carga não reconhecido (${String(row.want[i]).slice(0, 40)})` };
+    const c = fvEq(fv.db, f, row.now[i], false); if (!c) return { error: `${f.rm}: valor do RM não reconhecido (${String(row.now[i]).slice(0, 40)})` };
+    set.push(`${f.rm} = ${v}`); where.push(c);
+  }
+  const who = `${fv.table} ${row.keys.map((k) => String(k ?? '').trim()).join(' ')}`.replace(/[^\p{L}\p{N} ._/-]/gu, '').slice(0, 180);
+  const upd = `UPDATE ${fv.table} SET ${set.join(', ')} WHERE ${where.join(' AND ')};`;
+  return { text: fv.db === 'oracle'
+    ? `${upd} IF SQL%ROWCOUNT <> 1 THEN RAISE_APPLICATION_ERROR(-20001, '${who} mudou no RM. Nada foi alterado.'); END IF;`
+    : `${upd} IF @@ROWCOUNT <> 1 THROW 50001, N'${who} mudou no RM. Nada foi alterado.', 1;` };
+}
+
 // Entrada da tela → regras limpas (só o que difere do padrão do modelo). Campo/modo/valor fora do permitido = erro claro.
 function cleanRules(input, tables) {
   const out = { tables: {} };
   const scope = cleanScope(input && typeof input === 'object' ? input.scope : null);
   if (scope.length) out.scope = scope;
+  const rmDb = input && typeof input === 'object' && input.rmDb ? String(input.rmDb) : '';
+  if (rmDb && !RM_DBS[rmDb]) throw fail(`Banco do RM inválido (${rmDb}): escolha Oracle ou SQL Server.`);
+  if (rmDb) out.rmDb = rmDb;
+  const fvAt = [];
   const src = input && typeof input === 'object' && input.tables && typeof input.tables === 'object' ? input.tables : {};
   for (const t of tables) {
     const r = src[t.table];
@@ -168,13 +248,21 @@ function cleanRules(input, tables) {
     for (const f of def.fields) {
       const x = r.fields && typeof r.fields === 'object' ? r.fields[f.rm] : null;
       if (!x || typeof x !== 'object') continue;
-      const mode = String(x.mode || '');
+      const mode = x.mode === undefined || x.mode === null || x.mode === '' ? f.mode : String(x.mode);
       if (!modesFor(f).includes(mode)) throw fail(`${t.table}.${f.rm}: “${MODE_LABEL[mode] || mode}” não se aplica a este campo.`);
+      const o = {};
       if (mode === 'tolerancia') {
         const tol = Number(String(x.tol ?? '').replace(',', '.'));
         if (!(tol >= TOL_MIN && tol <= TOL_MAX)) throw fail(`${t.table}.${f.rm}: informe a tolerância (ex.: 0,01).`);
-        fields[f.rm] = { mode, tol };
-      } else if (mode !== f.mode) fields[f.rm] = { mode };
+        Object.assign(o, { mode, tol });
+      } else if (mode !== f.mode) o.mode = mode;
+      // corrigir no RM: só campo de valor que é comparado (a chave decide a linha; "não comparar" nunca diverge)
+      if (x.fv === true) {
+        if (f.key) throw fail(`${t.table}.${f.rm}: a Fórmula Visual não corrige campo da chave.`);
+        if (mode === 'ignorar') throw fail(`${t.table}.${f.rm}: campo em “não comparar” não diverge — tire o modo ou a correção no RM.`);
+        o.fv = true; fvAt.push(`${t.table}.${f.rm}`);
+      }
+      if (Object.keys(o).length) fields[f.rm] = o;
     }
     if (Object.keys(fields).length) tr.fields = fields;
     const fix = cleanDateFix(t, def, r.dateFix);
@@ -194,6 +282,7 @@ function cleanRules(input, tables) {
     if (exclude.length) tr.exclude = exclude;
     if (Object.keys(tr).length) out.tables[t.table] = tr;
   }
+  if (fvAt.length && !out.rmDb) throw fail(`Escolha o banco do RM (Oracle ou SQL Server) para gerar a Fórmula Visual de ${fvAt.join(', ')}.`);
   return out;
 }
 
@@ -202,7 +291,10 @@ function describeRules(def, rules) {
   const tr = (rules && rules.tables && rules.tables[def.table]) || {};
   const out = [];
   for (const e of tr.extra || []) out.push(`+ ${e.rm} × carga “${e.src}” (${KIND_LABEL[e.kind]})`);
-  for (const [col, x] of Object.entries(tr.fields || {})) out.push(`${col}: ${x.mode === 'tolerancia' ? `tolerância ${String(x.tol).replace('.', ',')}` : MODE_LABEL[x.mode]}`);
+  for (const [col, x] of Object.entries(tr.fields || {})) {
+    if (x.mode) out.push(`${col}: ${x.mode === 'tolerancia' ? `tolerância ${String(x.tol).replace('.', ',')}` : MODE_LABEL[x.mode]}`);
+    if (x.fv) out.push(`${col}: corrigir no RM (Fórmula Visual ${RM_DBS[rules.rmDb] || 'sem banco escolhido'})`);
+  }
   if (tr.dateFix) out.push(`${tr.dateFix.field}: data corrigida pela ${tr.dateFix.table} (${tr.dateFix.wrong} → ${tr.dateFix.right})`);
   for (const e of tr.exclude || []) out.push(`ignora ${e.field} em ${e.values.length > 6 ? `${e.values.slice(0, 6).join(', ')}… (${e.values.length})` : e.values.join(', ')}`);
   return out;
@@ -333,6 +425,10 @@ function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEm
   });
   if (lackingKey.length) return { error: `A carga ${def.source} não tem a(s) coluna(s) da chave: ${lackingKey.join(', ')}. Confira o nome no layout.` };
   const keys = used.filter((u) => u.f.key); const vals = used.filter((u) => !u.f.key);
+  // Fórmula Visual: campos marcados "corrigir no RM" (com o banco do RM escolhido na regra da base)
+  const fvOn = rmEmpty ? [] : vals.filter((u) => ((tr.fields || {})[u.f.rm] || {}).fv);
+  const fvDb = rules && RM_DBS[rules.rmDb] ? rules.rmDb : null;
+  if (fvOn.length && !fvDb) { warnings.push('Fórmula Visual não gerada: escolha o banco do RM nas regras da base'); fvOn.length = 0; }
   // chave além da pessoa (ex.: data, evento) tem de existir na cópia; tabela cuja chave é só a pessoa (PFUNC) precisa da CHAPA
   const extraKeys = def.fields.some((f) => f.key && f.rm !== 'CODCOLIGADA' && f.rm !== 'CHAPA');
   if (!rmEmpty && (extraKeys ? !keys.some((u) => u.f.rm !== 'CODCOLIGADA' && u.f.rm !== 'CHAPA') : !keys.some((u) => u.f.rm === 'CHAPA'))) return { error: `A cópia do RM (dbo.${def.table}) não tem as colunas da chave (${def.fields.filter((f) => f.key).map((f) => f.rm).join(', ')}): extraia a tabela do RM de novo.` };
@@ -379,7 +475,7 @@ function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEm
     if (lack.length) warnings.push(`a cópia do RM não tem ${[...new Set(lack)].join(', ')}: o escopo da migração não foi aplicado nesta tabela — extraia a tabela do RM de novo`);
     else owner = { cond: scopeOf(rules).map((c) => scopeCond(c, Rr(c.field))).join(' AND '), cols: scopeCols(rules).map((c) => ({ rm: c, r: Rr(c) })).filter((x) => x.r && !vals.some((u) => u.f.rm === x.rm)) };
   }
-  const rSel = used.flatMap((u) => [`${u.f.rm === 'CODCOLIGADA' ? `TRY_CAST(R0.${qn(u.r.name)} AS INT)` : normExpr(u.f.kind, u.mode, `R0.${qn(u.r.name)}`, u.r.type)} AS ${qn(u.alias)}`, ...(u.f.key ? [] : [`R0.${qn(u.r.name)} AS ${qn(u.raw)}`])]);
+  const rSel = used.flatMap((u) => [`${u.f.rm === 'CODCOLIGADA' ? `TRY_CAST(R0.${qn(u.r.name)} AS INT)` : normExpr(u.f.kind, u.mode, `R0.${qn(u.r.name)}`, u.r.type)} AS ${qn(u.alias)}`, ...(u.f.key && !fvOn.length ? [] : [`R0.${qn(u.r.name)} AS ${qn(u.raw)}`])]);
   if (owner) rSel.push(`CASE WHEN ${owner.cond} THEN 1 ELSE 0 END AS ${qn('LV~M')}`, ...owner.cols.map((x) => `R0.${qn(x.r.name)} AS ${qn(`LV~A ${x.rm}`)}`));
   const cteR = `R AS (\n  SELECT ${rSel.join(',\n    ')}\n  FROM [dbo].${qn(def.table)} AS R0${cols && Rr('CODCOLIGADA') ? `\n  WHERE TRY_CAST(R0.${qn(Rr('CODCOLIGADA').name)} AS INT) IN (${cols.join(', ')})` : ''}\n)`;
   const keyEq = keys.map((u) => `R.${qn(u.alias)} = Z.${qn(u.alias)}`).join(' AND ');
@@ -420,11 +516,15 @@ function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEm
       const kv = [...[...keys, ...vals].map((u) => `Z.${qn(u.alias)}`), ...(fix ? [`Z.${qn('LV~F')}`] : [])].join(', ');
       const same = (u) => (u.f.key ? `P.${qn(u.alias)} = Z.${qn(u.alias)}` : `(P.${qn(u.alias)} = Z.${qn(u.alias)} OR (P.${qn(u.alias)} IS NULL AND Z.${qn(u.alias)} IS NULL))`);
       const sameF = fix ? [`(P.${qn('LV~F')} = Z.${qn('LV~F')} OR (P.${qn('LV~F')} IS NULL AND Z.${qn('LV~F')} IS NULL))`] : [];
+      // Fórmula Visual (no fim, fora do CSV): chave do RM como está, valor atual do RM e valor da carga de cada campo marcado.
+      // Valor da carga: data normalizada (já com o ajuste de data), número como texto, texto como veio (sem tirar zeros à esquerda).
+      const fvNew = (u) => (u.f.kind === 'date' ? `Z.${qn(u.alias)}` : u.f.kind === 'text' ? `NULLIF(${txtOf(`Z.${qn(u.z.name)}`)}, N'')` : `CONVERT(NVARCHAR(60), CAST(Z.${qn(u.alias)} AS DECIMAL(38, 6)))`);
+      const fvCols = fvOn.length ? `, ${[...keys.map((u) => `P.${qn(`LV~Q ${u.f.rm}`)}`), ...fvOn.map((u) => `P.${qn(`RM ${u.f.rm}`)} AS ${qn(`LV~QO ${u.f.rm}`)}`), ...fvOn.map((u) => `${fvNew(u)} AS ${qn(`LV~QN ${u.f.rm}`)}`)].join(', ')}` : '';
       const aud = owner ? owner.cols : [];
       sql.diverge = assertRead(`WITH ${cteZ},\n${cteR},\nG AS (SELECT DISTINCT ${kv} FROM Z),\n`
-        + `P AS (\n  SELECT ${kv}, RTRIM(CONCAT(${diff.join(', ')}, N'')) AS ${qn('CAMPOS DIVERGENTES')}, ${[...vals.map((u) => `R.${qn(u.raw)} AS ${qn(`RM ${u.f.rm}`)}`), ...aud.map((x) => `R.${qn(`LV~A ${x.rm}`)} AS ${qn(`RM ${x.rm}`)}`), ...(owner ? [`R.${qn('LV~M')} AS ${qn('LV~M')}`] : [])].join(', ')},\n`
+        + `P AS (\n  SELECT ${kv}, RTRIM(CONCAT(${diff.join(', ')}, N'')) AS ${qn('CAMPOS DIVERGENTES')}, ${[...vals.map((u) => `R.${qn(u.raw)} AS ${qn(`RM ${u.f.rm}`)}`), ...aud.map((x) => `R.${qn(`LV~A ${x.rm}`)} AS ${qn(`RM ${x.rm}`)}`), ...(owner ? [`R.${qn('LV~M')} AS ${qn('LV~M')}`] : []), ...(fvOn.length ? keys.map((u) => `R.${qn(u.raw)} AS ${qn(`LV~Q ${u.f.rm}`)}`) : [])].join(', ')},\n`
         + `    ${score} AS ${qn('LV~S')}, ROW_NUMBER() OVER (PARTITION BY ${kv} ORDER BY ${owner ? `CASE WHEN ${score} = 0 THEN 0 ELSE 1 END, R.${qn('LV~M')} DESC, ` : ''}${score}) AS ${qn('LV~N')}\n  FROM G AS Z JOIN R ON ${keyEq}\n)\n`
-        + `SELECT ${outSel}, P.${qn('CAMPOS DIVERGENTES')}, ${[...vals.map((u) => u.f.rm), ...aud.map((x) => x.rm)].map((c) => `P.${qn(`RM ${c}`)}`).join(', ')}, Z.${qn('LV~COL')}${owner ? `, 1 - P.${qn('LV~M')} AS ${qn('LV~C')}` : ''}\nFROM Z\n`
+        + `SELECT ${outSel}, P.${qn('CAMPOS DIVERGENTES')}, ${[...vals.map((u) => u.f.rm), ...aud.map((x) => x.rm)].map((c) => `P.${qn(`RM ${c}`)}`).join(', ')}, Z.${qn('LV~COL')}${owner ? `, 1 - P.${qn('LV~M')} AS ${qn('LV~C')}` : ''}${fvCols}\nFROM Z\n`
         + `JOIN P ON ${[...[...keys, ...vals].map(same), ...sameF].join(' AND ')}\nWHERE P.${qn('LV~N')} = 1 AND P.${qn('LV~S')} > 0${orderBy}`, 'DIVERGE');
     } else sql.diverge = null;
   }
@@ -473,7 +573,8 @@ function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEm
   const bad = txtCols.filter((c, i) => !kinds[i]);
   const txt = { columns: txtCols.map((c) => c.name), index: txtCols.map((c) => outColumns.indexOf(c.name)), kinds, pending: bad.length ? `tipo sem conversão conferida para o TXT: ${bad.map((c) => `${c.name} (${c.type})`).join(', ')}` : null };
   return { sql, outColumns, txt, checks, dateFix: fix ? { field: fix.u.f.rm, table: fix.df.table, columns: ['SITUACAO', `RM ${fix.u.f.rm}`, ...fix.cols] } : null, keyCols: keys.map((u) => u.f.rm), compared: vals.map((u) => (u.mode === 'exato' ? u.f.rm : `${u.f.rm} (${u.mode === 'tolerancia' ? `±${String(u.tol).replace('.', ',')}` : MODE_LABEL[u.mode]})`)), warnings, notes, scoped: !!(zColig && cols), owner: !!owner,
-    divColumns: ['CAMPOS DIVERGENTES', ...vals.map((u) => `RM ${u.f.rm}`), ...(owner ? owner.cols.map((x) => `RM ${x.rm}`) : [])] };
+    divColumns: ['CAMPOS DIVERGENTES', ...vals.map((u) => `RM ${u.f.rm}`), ...(owner ? owner.cols.map((x) => `RM ${x.rm}`) : [])],
+    fv: fvOn.length && sql.diverge ? { db: fvDb, table: def.table, keys: keys.map((u) => ({ rm: u.f.rm, kind: u.f.rm === 'CODCOLIGADA' ? 'int' : u.f.kind })), fields: fvOn.map((u) => ({ rm: u.f.rm, kind: u.f.kind })) } : null };
 }
 
 // ---------- TXT do Hop ----------
@@ -518,4 +619,4 @@ function txtName(source, coligada) {
 const publicModel = (tables) => tables.filter((t) => t.folha).map((t) => ({ table: t.table, title: t.title, source: t.folha.source,
   fields: t.folha.fields.map((f) => ({ rm: f.rm, src: f.src, kind: f.kind, key: f.key, mode: f.mode, modes: modesFor(f) })) }));
 
-module.exports = { cleanChecks, checkCols, checkCond, cleanDateFix, dateFixOf, MODE_LABEL, KINDS, KIND_LABEL, MAX_EXTRA, modesFor, cleanExtra, withExtra, rmSqlOf, SCOPE_FIELDS, SCOPE_OPS, cleanScope, scopeOf, scopeCols, describeScope, cleanRules, describeRules, normName, resolver, normExpr, build, javaDouble, txtType, txtLine, txtName, publicModel };
+module.exports = { RM_DBS, fvStatement, fvDate, cleanChecks, checkCols, checkCond, cleanDateFix, dateFixOf, MODE_LABEL, KINDS, KIND_LABEL, MAX_EXTRA, modesFor, cleanExtra, withExtra, rmSqlOf, SCOPE_FIELDS, SCOPE_OPS, cleanScope, scopeOf, scopeCols, describeScope, cleanRules, describeRules, normName, resolver, normExpr, build, javaDouble, txtType, txtLine, txtName, publicModel };

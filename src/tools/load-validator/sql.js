@@ -310,17 +310,28 @@ async function validateFolha(req, it, coligadas, canPause = false) {
 
   // DIVERGE → DIVERGE_<tabela>.csv (carga + CAMPOS DIVERGENTES + valores do RM)
   const divBy = new Map(); let divergeRows = 0; const divergeCsv = path.join(it.dir, `DIVERGE_${label}.csv`);
+  // Fórmula Visual (campos marcados "corrigir no RM"): coluna FORMULA_VISUAL no fim do DIVERGE, um UPDATE por linha. Só texto: nada
+  // roda no RM. Linhas do cliente (escopo) não ganham fórmula.
+  const fv = b.fv ? { db: b.fv.db, fields: b.fv.fields.map((f) => f.rm), rows: 0, skipped: 0, byColigada: new Map() } : null;
   if (b.sql.diverge) {
     let head = null;
     const iCol = nOut + b.divColumns.length; // depois das colunas do CSV: coligada e, com escopo, LV~C
+    const fvAt = iCol + 1 + (b.owner ? 1 : 0); const nk = b.fv ? b.fv.keys.length : 0; const nf = b.fv ? b.fv.fields.length : 0;
     await streamRows(req(), b.sql.diverge, (r) => {
       const col = int(r[iCol]);
       if (b.owner && Number(r[iCol + 1]) === 1) { toClient('diverge', col, r.slice(0, iCol)); return; }
       divergeRows++;
       divBy.set(col, (divBy.get(col) || 0) + 1);
-      sink('div', divergeCsv, head).write(`${r.slice(0, iCol).map(csvCell).join(';')}\r\n`);
-    }, drains(), (cols) => { head = csvHead(cols.slice(0, iCol)); }, canPause);
+      const cells = r.slice(0, iCol);
+      if (fv) {
+        const st = F.fvStatement(b.fv, { keys: r.slice(fvAt, fvAt + nk), now: r.slice(fvAt + nk, fvAt + nk + nf), want: r.slice(fvAt + nk + nf, fvAt + nk + 2 * nf), diff: new Set(String(r[nOut] || '').split(/\s+/)) });
+        if (st.text) { fv.rows++; fv.byColigada.set(col, (fv.byColigada.get(col) || 0) + 1); } else if (st.error) fv.skipped++;
+        cells.push(st.text || (st.error ? `NÃO GERADA: ${st.error}` : ''));
+      }
+      sink('div', divergeCsv, head).write(`${cells.map(csvCell).join(';')}\r\n`);
+    }, drains(), (cols) => { head = csvHead([...cols.slice(0, iCol), ...(fv ? ['FORMULA_VISUAL'] : [])]); }, canPause);
   }
+  if (fv) fv.byColigada = [...fv.byColigada].sort((x, y) => x[0] - y[0]).map(([coligada, rows]) => ({ coligada, rows }));
   await closeAll(sinks); await closeAll(csinks); sinks.clear();
 
   // Ajuste de data (regra da base): situação por coligada + AJUSTE_<tabela>.csv com o que não está ajustado (linha da tabela de apoio).
@@ -366,7 +377,7 @@ async function validateFolha(req, it, coligadas, canPause = false) {
   return { ...base, carga, cargaTotal, excluded, dupKeys, falta: faltaRows, diverge: divergeRows, missing: faltaRows + divergeRows,
     ...(b.owner ? { cliente: cli.falta + cli.diverge, clienteFalta: cli.falta, clienteDiverge: cli.diverge } : {}),
     scoped: b.scoped, rmEmpty: !!it.rmEmpty, byColigada, keyCols: b.keyCols, compared: b.compared, notes: b.notes, warnings,
-    ...(dateFix ? { dateFix } : {}), ...(checks ? { checks } : {}),
+    ...(dateFix ? { dateFix } : {}), ...(checks ? { checks } : {}), ...(fv ? { fv } : {}),
     files: { falta: faltaRows ? faltaCsv : null, diverge: divergeRows ? divergeCsv : null, cliente: cli.falta + cli.diverge ? clienteCsv : null,
       ajuste: dateFix && dateFix.listed ? ajusteCsv : null, regras: checks && checks.erros + checks.observacoes ? regrasCsv : null, txt: [...txt.values()].sort((x, y) => x.coligada - y.coligada) },
     file: faltaRows ? faltaCsv : null, sql: b.sql.falta, sqlDiverge: b.sql.diverge };

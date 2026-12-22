@@ -13,7 +13,8 @@ const fs = require('fs');
 const path = require('path');
 const { checkReadOnly } = require('../db-explorer/readonly');
 const C = require('./catalog'); // regras puras (filtro de coligada na validação)
-const F = require('./folha'); // Folha: comparação estruturada (FALTA × DIVERGE) e TXT do Hop
+const F = require('./folha');
+const X = require('./xlsx-out'); // DIVERGE em planilha (gravada em fluxo) // Folha: comparação estruturada (FALTA × DIVERGE) e TXT do Hop
 
 const q = (s) => `[${String(s).replace(/\]/g, ']]')}]`;
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
@@ -308,13 +309,16 @@ async function validateFolha(req, it, coligadas, canPause = false) {
   }, drains(), null, canPause);
   await closeAll(sinks); sinks.clear();
 
-  // DIVERGE → DIVERGE_<tabela>.csv (carga + CAMPOS DIVERGENTES + valores do RM)
-  const divBy = new Map(); let divergeRows = 0; const divergeCsv = path.join(it.dir, `DIVERGE_${label}.csv`);
+  // DIVERGE → DIVERGE_<tabela>.xlsx: aba "Diverge" (carga + CAMPOS DIVERGENTES + valores do RM) e, com campos marcados "corrigir no
+  // RM", aba "Fórmula Visual" só com as linhas que têm fórmula. As linhas passam por arquivos temporários (a planilha é gravada em
+  // fluxo depois da leitura) que são apagados no fim.
+  const divBy = new Map(); let divergeRows = 0; const divergeXlsx = path.join(it.dir, `DIVERGE_${label}.xlsx`);
+  const divTmp = path.join(it.dir, `.DIVERGE_${label}.tmp`); const fvTmp = path.join(it.dir, `.FORMULA_${label}.tmp`);
   // Fórmula Visual (campos marcados "corrigir no RM"): coluna FORMULA_VISUAL no fim do DIVERGE, um UPDATE por linha. Só texto: nada
   // roda no RM. Linhas do cliente (escopo) não ganham fórmula.
   const fv = b.fv ? { db: b.fv.db, fields: b.fv.fields.map((f) => f.rm), rows: 0, skipped: 0, byColigada: new Map() } : null;
   if (b.sql.diverge) {
-    let head = null;
+    let head = null; let fvLines = 0;
     const iCol = nOut + b.divColumns.length; // depois das colunas do CSV: coligada e, com escopo, LV~C
     const fvAt = iCol + 1 + (b.owner ? 1 : 0); const nk = b.fv ? b.fv.keys.length : 0; const nf = b.fv ? b.fv.fields.length : 0;
     await streamRows(req(), b.sql.diverge, (r) => {
@@ -324,12 +328,20 @@ async function validateFolha(req, it, coligadas, canPause = false) {
       divBy.set(col, (divBy.get(col) || 0) + 1);
       const cells = r.slice(0, iCol);
       if (fv) {
-        const st = F.fvStatement(b.fv, { keys: r.slice(fvAt, fvAt + nk), now: r.slice(fvAt + nk, fvAt + nk + nf), want: r.slice(fvAt + nk + nf, fvAt + nk + 2 * nf), diff: new Set(String(r[nOut] || '').split(/\s+/)) });
+        const keys = r.slice(fvAt, fvAt + nk);
+        const st = F.fvStatement(b.fv, { keys, now: r.slice(fvAt + nk, fvAt + nk + nf), want: r.slice(fvAt + nk + nf, fvAt + nk + 2 * nf), diff: new Set(String(r[nOut] || '').split(/\s+/)) });
         if (st.text) { fv.rows++; fv.byColigada.set(col, (fv.byColigada.get(col) || 0) + 1); } else if (st.error) fv.skipped++;
-        cells.push(st.text || (st.error ? `NÃO GERADA: ${st.error}` : ''));
+        if (st.text || st.error) { fvLines++; sink('fv', fvTmp).write(`${JSON.stringify([...keys, r[nOut], st.text || `NÃO GERADA: ${st.error}`])}\n`); }
       }
-      sink('div', divergeCsv, head).write(`${cells.map(csvCell).join(';')}\r\n`);
-    }, drains(), (cols) => { head = csvHead([...cols.slice(0, iCol), ...(fv ? ['FORMULA_VISUAL'] : [])]); }, canPause);
+      sink('div', divTmp).write(`${JSON.stringify(cells)}\n`);
+    }, drains(), (cols) => { head = cols.slice(0, iCol); }, canPause);
+    await closeAll(sinks); sinks.clear();
+    try {
+      if (divergeRows) {
+        await X.writeSheets(divergeXlsx, [{ name: 'Diverge', head, rowsFile: divTmp },
+          ...(fv && fvLines ? [{ name: 'Fórmula Visual', head: [...b.fv.keys.map((k) => k.rm), 'CAMPOS DIVERGENTES', 'FORMULA_VISUAL'], rowsFile: fvTmp, widths: [...b.fv.keys.map(() => 12), 28, 160] }] : [])]);
+      }
+    } finally { for (const f of [divTmp, fvTmp]) fs.rmSync(f, { force: true }); }
   }
   if (fv) fv.byColigada = [...fv.byColigada].sort((x, y) => x[0] - y[0]).map(([coligada, rows]) => ({ coligada, rows }));
   await closeAll(sinks); await closeAll(csinks); sinks.clear();
@@ -378,7 +390,7 @@ async function validateFolha(req, it, coligadas, canPause = false) {
     ...(b.owner ? { cliente: cli.falta + cli.diverge, clienteFalta: cli.falta, clienteDiverge: cli.diverge } : {}),
     scoped: b.scoped, rmEmpty: !!it.rmEmpty, byColigada, keyCols: b.keyCols, compared: b.compared, notes: b.notes, warnings,
     ...(dateFix ? { dateFix } : {}), ...(checks ? { checks } : {}), ...(fv ? { fv } : {}),
-    files: { falta: faltaRows ? faltaCsv : null, diverge: divergeRows ? divergeCsv : null, cliente: cli.falta + cli.diverge ? clienteCsv : null,
+    files: { falta: faltaRows ? faltaCsv : null, diverge: divergeRows ? divergeXlsx : null, cliente: cli.falta + cli.diverge ? clienteCsv : null,
       ajuste: dateFix && dateFix.listed ? ajusteCsv : null, regras: checks && checks.erros + checks.observacoes ? regrasCsv : null, txt: [...txt.values()].sort((x, y) => x.coligada - y.coligada) },
     file: faltaRows ? faltaCsv : null, sql: b.sql.falta, sqlDiverge: b.sql.diverge };
 }

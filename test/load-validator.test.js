@@ -802,6 +802,28 @@ test('API: RM sem linhas e sem cópia anterior não é erro (nada a gravar; vali
 });
 
 // ---------- Folha: PFUNC (regras de importação) e ajuste de data — regras puras, sem banco ----------
+test('folha: DIVERGE em planilha — gravada em fluxo, aba cheia continua na seguinte, sem caractere que quebra o arquivo', async () => {
+  const X = require('../src/tools/load-validator/xlsx-out');
+  const ExcelJS = require('exceljs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lv-xlsx-'));
+  try {
+    const rows = path.join(dir, 'r.tmp'); const fvr = path.join(dir, 'f.tmp');
+    fs.writeFileSync(rows, [JSON.stringify(['1', '000001', null, 'a\u0001b']), '["1","000002","x","y"]', '', '["2","000003","z",null]'].join('\n'));
+    fs.writeFileSync(fvr, `${JSON.stringify(['1', '000001', 'NOME', "UPDATE PFUNC SET NOME = 'X' WHERE CHAPA = '000001';"])}\n`);
+    const file = path.join(dir, 'DIVERGE_T.xlsx');
+    const c = await X.writeSheets(file, [{ name: 'Diverge', head: ['CODCOLIGADA', 'CHAPA', 'A', 'B'], rowsFile: rows }, { name: 'Fórmula Visual', head: ['CODCOLIGADA', 'CHAPA', 'CAMPOS DIVERGENTES', 'FORMULA_VISUAL'], rowsFile: fvr, widths: [12, 12, 28, 160] }], { maxRows: 2 });
+    assert.deepEqual(c, [{ name: 'Diverge', rows: 3, sheets: 2 }, { name: 'Fórmula Visual', rows: 1, sheets: 1 }]);
+    const wb = new ExcelJS.Workbook(); await wb.xlsx.readFile(file);
+    assert.deepEqual(wb.worksheets.map((w) => [w.name, w.rowCount]), [['Diverge', 3], ['Diverge (2)', 2], ['Fórmula Visual', 2]]);
+    const d = wb.getWorksheet('Diverge');
+    assert.deepEqual(d.getRow(1).values.slice(1), ['CODCOLIGADA', 'CHAPA', 'A', 'B']); assert.equal(d.getRow(1).font.bold, true);
+    assert.equal(d.getRow(2).getCell(2).value, '000001', 'código com zero à esquerda fica texto');
+    assert.equal(d.getRow(2).getCell(4).value, 'ab', 'caractere de controle sai');
+    assert.equal(wb.getWorksheet('Diverge (2)').getRow(2).getCell(1).value, '2', 'cada aba com o cabeçalho');
+    assert.match(wb.getWorksheet('Fórmula Visual').getRow(2).getCell(4).value, /^UPDATE PFUNC/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('folha: Fórmula Visual de correção — regra, SQL só de leitura e UPDATE de 1 linha protegido', () => {
   const FOLHA = require('../src/tools/load-validator/catalog-folha');
   const T = FOLHA.TABLES;

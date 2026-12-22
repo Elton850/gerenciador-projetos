@@ -40,7 +40,7 @@
   // Grupos de tabelas (só apresentação): nome do grupo e descrição curta de cada tabela do RM. Tabela fora dos grupos → "Outras".
   const GROUPS = {
     folha: [
-      ['Dependentes', [['PFDEPEND', 'Dependentes']]],
+      ['Funcionários', [['PFUNC', 'Funcionários (cadastro e regras de importação)'], ['PFDEPEND', 'Dependentes']]],
       ['Férias', [['PFUFERIAS', 'Período aquisitivo'], ['PFUFERIASPER', 'Período de gozo'], ['PFUFERIASRECIBO', 'Recibo de férias'], ['PFUFERIASVERBAS', 'Verbas de férias']]],
       ['Históricos', [['PFHSTSAL', 'Salário'], ['PFHSTFCO', 'Função'], ['PFHSTSEC', 'Seção'], ['PFHSTSIT', 'Situação'], ['PFHSTCSD', 'Contribuição sindical'], ['PFHSTNDP', 'Nº de dependentes'], ['PFHSTAFT', 'Afastamento']]],
       ['Ficha financeira', [['PFPERFF', 'Períodos da ficha'], ['PFFINANC', 'Ficha financeira']]],
@@ -124,7 +124,7 @@
       dbSel.onchange = () => { db.v = dbSel.value; };
       const dbHost = h('div', { class: 'lv-scope' }, h('div', { class: 'lv-rule-head' }, h('span', { class: 'lv-strong' }, 'Fórmula Visual de correção'), h('span', { class: 'muted small' }, 'campo marcado “corrigir no RM” ganha, no DIVERGE, o UPDATE que leva o RM ao valor da carga')),
         h('label', { class: 'lv-field' }, h('span', null, 'Banco do RM'), dbSel),
-        h('p', { class: 'muted small' }, 'A ferramenta só escreve o texto (coluna FORMULA_VISUAL do DIVERGE): você roda na Fórmula Visual do RM, por coligada. Cada UPDATE pega uma linha pela chave e só altera se o RM ainda estiver como na cópia; senão o bloco para e nada é gravado. Marque só os campos em que o RM deve seguir a carga.'));
+        h('p', { class: 'muted small' }, 'A ferramenta só escreve o texto (aba “Fórmula Visual” da planilha do Diverge): você roda na Fórmula Visual do RM, por coligada. Cada UPDATE pega uma linha pela chave e só altera se o RM ainda estiver como na cópia; senão o bloco para e nada é gravado. Marque só os campos em que o RM deve seguir a carga.'));
       // Escopo da migração: quais linhas do RM são da migração. Monta a condição por escolhas (nunca SQL da tela).
       const scHost = h('div', { class: 'lv-scope' });
       const drawScope = () => {
@@ -506,7 +506,7 @@
             h('th', { class: 'lv-col-meter', title: scoped ? 'Sobre a carga sem as linhas do cliente' : null }, '% no RM'), isF ? h('th', null, 'Baixar') : null)),
           h('tbody', null, rows))) : h('p', { class: 'muted' }, 'Nenhuma validação neste filtro.'));
     }
-    // Linha da Folha: Falta (TXT) e Diverge (CSV) separados; avisos e regras num selo discreto; coligadas recolhidas.
+    // Linha da Folha: Falta (TXT) e Diverge (planilha) separados; avisos e regras num selo discreto; coligadas recolhidas.
     function folhaRow(v, scoped) {
       const cell = (x) => (scoped ? [h('td', { class: 'num', title: x.clienteFalta !== undefined ? `${N(x.clienteFalta)} falta(s) e ${N(x.clienteDiverge)} divergência(s) explicadas por lançamento do cliente` : null }, x.cliente === undefined ? '—' : h('span', { class: 'muted' }, N(x.cliente)))] : []);
       const p = pctOf(v.carga - (v.cliente || 0), v.missing);
@@ -526,7 +526,7 @@
       const btns = [
         txtPick,
         ...(txts.length === 1 ? txts.map((t) => h('button', { class: 'btn ghost sm', title: `TXT complementar da coligada ${t.coligada}: ${N(t.rows)} linha(s) FALTA no layout do Hop`, onclick: get(t.i, `${v.label}_COL_${t.coligada}.txt`) }, 'TXT')) : []),
-        dl.diverge !== null && dl.diverge !== undefined ? h('button', { class: 'btn ghost sm', title: 'Linhas DIVERGE: carga + campos divergentes + valor do RM (CSV)', onclick: get(dl.diverge, `DIVERGE_${v.label}.csv`) }, 'Diverge') : null,
+        dl.diverge !== null && dl.diverge !== undefined ? h('button', { class: 'btn ghost sm', title: 'Linhas DIVERGE (planilha): aba Diverge com carga + campos divergentes + valor do RM; com campos marcados “corrigir”, aba Fórmula Visual só com as linhas que têm fórmula', onclick: get(dl.diverge, `DIVERGE_${v.label}.csv`) }, 'Diverge') : null,
         dl.cliente !== null && dl.cliente !== undefined ? h('button', { class: 'btn ghost sm', title: 'Diferenças explicadas por lançamento do cliente no RM, com o motivo e o usuário (CSV)', onclick: get(dl.cliente, `DO_CLIENTE_${v.label}.csv`) }, 'Cliente') : null,
         dl.ajuste !== null && dl.ajuste !== undefined ? h('button', { class: 'btn ghost sm', title: 'Ajuste de data: linhas da tabela de apoio que ainda não estão com a data correta no RM (pendentes, outra data ou fora do RM), com todas as colunas da tabela de apoio (CSV)', onclick: get(dl.ajuste, `AJUSTE_${v.label}.csv`) }, 'Ajuste') : null,
         dl.regras !== null && dl.regras !== undefined ? h('button', { class: 'btn ghost sm', title: 'Regras de importação: cada caso com a regra, se é ERRO DA CARGA ou OBSERVAÇÃO (já veio assim na carga) e os valores no RM e na carga (CSV)', onclick: get(dl.regras, `REGRAS_${v.label}.csv`) }, 'Regras') : null,
@@ -546,7 +546,7 @@
             v.checks ? h('span', { class: `lv-tag${v.checks.erros ? ' bad' : ''}`, title: [`Regras de importação: ${v.checks.rules} conferida(s) no RM e na carga.`, 'ERRO DA CARGA = vale no RM e não na carga (a importação perdeu ou trocou o dado). OBSERVAÇÃO = já veio assim na carga (dado de origem): aparece, mas não conta como erro.',
               ...v.checks.byRule.map((r) => `${r.label}: ${N(r.erros)} erro(s) · ${N(r.observacoes)} observação(ões)`)].join('\n') },
             `regras: ${N(v.checks.erros)} erro(s) · ${N(v.checks.observacoes)} obs.`) : null,
-            v.fv ? h('span', { class: `lv-tag${v.fv.skipped ? ' warn' : ''}`, title: [`Fórmula Visual (${v.fv.db === 'oracle' ? 'Oracle' : 'SQL Server'}): corrige no RM ${v.fv.fields.join(', ')}.`, `${N(v.fv.rows)} UPDATE(s) na coluna FORMULA_VISUAL do Diverge${v.fv.skipped ? ` · ${N(v.fv.skipped)} não gerado(s): valor não reconhecido, corrigir à mão` : ''}.`,
+            v.fv ? h('span', { class: `lv-tag${v.fv.skipped ? ' warn' : ''}`, title: [`Fórmula Visual (${v.fv.db === 'oracle' ? 'Oracle' : 'SQL Server'}): corrige no RM ${v.fv.fields.join(', ')}.`, `${N(v.fv.rows)} UPDATE(s) na aba Fórmula Visual do Diverge${v.fv.skipped ? ` · ${N(v.fv.skipped)} não gerado(s): valor não reconhecido, corrigir à mão` : ''}.`,
               ...v.fv.byColigada.map((c) => `coligada ${c.coligada}: ${N(c.rows)}`), v.fv.db === 'oracle' ? 'Rodar por coligada dentro de BEGIN … COMMIT; END;' : 'Rodar por coligada dentro de SET XACT_ABORT ON; BEGIN TRAN; … COMMIT;'].join('\n') },
             `fórmula: ${N(v.fv.rows)}`) : null) : null,
           toggle || v.sqlText ? h('div', { class: 'lv-row-acts' }, toggle,
@@ -602,7 +602,7 @@
             h('thead', null, h('tr', null, ['TXT', 'No RM', 'Linhas no TXT', 'A subir', 'Só no RM', 'Situação'].map((x, i) => h('th', { class: i && i < 5 ? 'num' : null }, x)))),
             h('tbody', null, res.rows.map((r) => h('tr', null, h('td', { class: 'mono lv-strong' }, r.table), h('td', { class: 'num' }, N(r.inRm)), h('td', { class: 'num' }, N(r.txtLines)), h('td', { class: 'num' }, r.toLoad ? pill('soon', N(r.toLoad)) : N(r.toLoad)), h('td', { class: 'num' }, N(r.onlyRm)), h('td', null, h('span', { class: 'lv-sub' }, r.status)))))))) : null,
         res.warnings && res.warnings.length ? h('ul', { class: 'lv-callout warn' }, res.warnings.map((w) => h('li', null, w))) : null,
-        res.dir ? h('div', { class: 'lv-files' }, h('span', { class: 'muted small' }, (res.validation || []).some((v) => v.folha) ? 'Arquivos (RESUMO, COMPLEMENTO\\ com os TXT, FALTA_/DIVERGE_*.csv, cópias, CONSULTAS_VALIDACAO.sql):' : 'Arquivos (resumo, linhas que não subiram, cópias, CONSULTAS_VALIDACAO.sql):'), h('code', { class: 'mono' }, res.dir),
+        res.dir ? h('div', { class: 'lv-files' }, h('span', { class: 'muted small' }, (res.validation || []).some((v) => v.folha) ? 'Arquivos (RESUMO, COMPLEMENTO\\ com os TXT, FALTA_*.csv, DIVERGE_*.xlsx, cópias, CONSULTAS_VALIDACAO.sql):' : 'Arquivos (resumo, linhas que não subiram, cópias, CONSULTAS_VALIDACAO.sql):'), h('code', { class: 'mono' }, res.dir),
           h('button', { class: 'btn ghost sm', onclick: () => copyText(res.dir, 'Caminho copiado.') }, 'Copiar caminho'),
           (res.validation || []).some((v) => v.sqlText) ? h('button', { class: 'btn ghost sm', title: 'Todas as consultas de comparação desta execução, uma depois da outra', onclick: () => copyText(res.validation.filter((v) => v.sqlText).map((v) => v.sqlText).join('\r\n'), 'Todas as consultas copiadas: cole no SSMS.') }, 'Copiar todas as consultas') : null) : null,
         j.log && j.log.length ? h('details', { class: 'lv-log' }, h('summary', null, `Registro (${j.log.length})`), h('pre', null, j.log.join('\n'))) : null));

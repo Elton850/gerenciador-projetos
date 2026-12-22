@@ -14,6 +14,14 @@ const core = require('../src/db-core');
 const C = require('../src/tools/load-validator/catalog');
 const SQLM = require('../src/tools/load-validator/sql');
 const F = require('../src/tools/load-validator/folha');
+const ExcelJS = require('exceljs');
+// aba da planilha → texto como o CSV (cabeçalho + linhas, células separadas por ';', CRLF), para as conferências
+async function sheet(file, name = 'Diverge') {
+  const wb = new ExcelJS.Workbook(); await wb.xlsx.readFile(file);
+  const ws = wb.getWorksheet(name); if (!ws) return null;
+  const out = []; ws.eachRow((row) => out.push(Array.from(row.values).slice(1).map((v) => (v === null || v === undefined ? '' : String(v))).join(';')));
+  return out.join('\r\n');
+}
 
 const DB = 'GP_LV_FOLHA_TESTE';
 const master = { server: 'localhost', auth: 'windows', database: 'master' };
@@ -77,8 +85,11 @@ function values(f, r, coligada, bump = false) {
       assert.equal(txt.split('\r\n').length, 2, `${v.label}: uma linha no TXT, CRLF`);
       assert.ok(txt.startsWith('00003;'), `${v.label}: TXT sem CODCOLIGADA, começa pela CHAPA`);
       assert.match(path.basename(v.files.txt[0].file), /_COL_1\.txt$/, v.label);
-      const div = fs.readFileSync(v.files.diverge, 'utf8');
+      assert.match(path.basename(v.files.diverge), /^DIVERGE_.+\.xlsx$/, v.label);
+      assert.deepEqual(fs.readdirSync(path.dirname(v.files.diverge)).filter((f) => f.endsWith('.tmp')), [], 'temporários apagados');
+      const div = await sheet(v.files.diverge);
       assert.match(div, /CAMPOS DIVERGENTES/, v.label);
+      assert.equal(await sheet(v.files.diverge, 'Fórmula Visual'), null, 'sem campo marcado: sem aba de fórmula');
       assert.equal(div.trim().split('\r\n').length, 2, `${v.label}: cabeçalho + 1 linha`);
     }
     // coligadas 1 e 3: a 3 não está no RM (100% FALTA), um TXT por coligada
@@ -93,7 +104,7 @@ function values(f, r, coligada, bump = false) {
     const extraRules = F.cleanRules({ tables: Object.fromEntries(sys.tables.map((t) => [t.table, { extra: [{ rm: 'EXTRAOBS', src: 'Obs extra', kind: 'text' }] }])) }, sys.tables);
     for (const v of await val('extra', { coligadas: [1] }, {}, extraRules)) {
       assert.deepEqual([v.carga, v.falta, v.diverge], [3, 1, 2], v.label);
-      const div = fs.readFileSync(v.files.diverge, 'utf8').trim().split('\r\n');
+      const div = (await sheet(v.files.diverge)).split('\r\n');
       assert.equal(div.filter((l) => /;EXTRAOBS;/.test(l)).length, 1, `${v.label}: só a linha 1 diverge no campo a mais\n${div.join('\n')}`);
     }
 
@@ -130,7 +141,7 @@ function values(f, r, coligada, bump = false) {
       const z = [1, 2, 3, 4, 5, 6, 7, 8].map((c) => [...mk(c, { side: 'z' }), 'x']);
       await run(conn, `DELETE dbo.${q(t.folha.source)}; INSERT dbo.${q(t.folha.source)} VALUES ${z.map((row) => `(${row.map(lit).join(', ')})`).join(', ')}`);
     }
-    const chapas = (file) => fs.readFileSync(file, 'utf8').trim().split('\r\n').slice(1).map((l) => (l.match(/0000\d/) || [])[0]).sort().join(',');
+    const chapas = async (file) => (file.endsWith('.xlsx') ? await sheet(file) : fs.readFileSync(file, 'utf8')).trim().split('\r\n').slice(1).map((l) => (l.match(/0000\d/) || [])[0]).sort().join(',');
     for (const v of await val('escopo', { coligadas: [1] }, {}, scopeRules)) {
       // sem data na chave (dependentes) não há "outro mês": a linha da pessoa 4 é a mesma nos dois lados e está no RM
       const t = sys.tables.find((x) => x.table === v.label).folha;
@@ -139,9 +150,9 @@ function values(f, r, coligada, bump = false) {
       const person = !t.fields.some((f) => f.key && !['CODCOLIGADA', 'CHAPA'].includes(f.rm));
       assert.deepEqual([v.carga, v.falta, v.diverge, v.cliente, v.clienteFalta, v.clienteDiverge, v.missing], dated ? [8, 2, 3, 2, 1, 1, 5] : person ? [8, 1, 3, 1, 0, 1, 4] : [8, 1, 3, 2, 1, 1, 4], v.label);
       assert.deepEqual(v.byColigada, [{ coligada: 1, carga: 8, missing: v.missing, falta: v.falta, diverge: 3, cliente: v.cliente }], v.label);
-      assert.equal(chapas(v.files.falta), dated ? '00004,00006' : '00006', v.label);
-      assert.equal(chapas(v.files.diverge), '00002,00007,00008', v.label);
-      assert.equal(chapas(v.files.cliente), person ? '00005' : '00003,00005', v.label);
+      assert.equal(await chapas(v.files.falta), dated ? '00004,00006' : '00006', v.label);
+      assert.equal(await chapas(v.files.diverge), '00002,00007,00008', v.label);
+      assert.equal(await chapas(v.files.cliente), person ? '00005' : '00003,00005', v.label);
       const txt = fs.readFileSync(v.files.txt[0].file, 'utf8');
       assert.ok(!/00003|00005/.test(txt), `${v.label}: linha do cliente não vai ao TXT`);
       const cl = fs.readFileSync(v.files.cliente, 'utf8').trim().split('\r\n'); const n = cl[0].split(';').length;
@@ -182,7 +193,7 @@ function values(f, r, coligada, bump = false) {
       assert.equal(aj.length, 4, 'cabeçalho + B, C e D (A está ajustada)');
       assert.match(aj[0], /SITUACAO;RM DTPAGTO;CODCOLIGADA;CHAPA;.*FORMULA_VISUAL$/);
       assert.ok(aj.some((l) => /^PENDENTE.*;B;.*UPDATE B$/.test(l)) && aj.some((l) => /^OUTRA DATA.*;C;/.test(l)) && aj.some((l) => /^NÃO ESTÁ NO RM.*;D;/.test(l)), aj.join('\n'));
-      assert.match(fs.readFileSync(v.files.diverge, 'utf8'), /;C;[^\r]*;DTPAGTO;/, 'C diverge em DTPAGTO');
+      assert.match(await sheet(v.files.diverge), /;C;[^\r]*;DTPAGTO;/, 'C diverge em DTPAGTO');
       // tabela de apoio sem uma coluna da chave: avisa e compara como antes (B e C divergem, A também: RM ≠ carga)
       await run(conn, 'ALTER TABLE dbo.ZTESTE_AJUSTE DROP COLUMN CODEVENTO');
       const dir2 = path.join(tmp, 'ajuste2'); fs.mkdirSync(dir2);
@@ -238,9 +249,11 @@ function values(f, r, coligada, bump = false) {
       const [w] = await SQLM.validate(core, conn, '', { items: [{ label: 'PFUNC', source: pf.source, folha: pf, rules: fvRules, dir: fdir }], coligadas: [1] }, { progress: () => {} });
       assert.equal(w.error, undefined, w.error);
       assert.deepEqual([w.fv.db, w.fv.rows, w.fv.skipped, w.fv.fields], ['sqlserver', 2, 0, ['CODSECAO', 'DATADEMISSAO'].filter((c) => pf.fields.some((f) => f.rm === c)).sort((x, y) => pf.fields.findIndex((f) => f.rm === x) - pf.fields.findIndex((f) => f.rm === y))]);
-      const dl = fs.readFileSync(w.files.diverge, 'utf8').replace(/^\uFEFF/, '').trim().split('\r\n');
-      assert.ok(dl[0].endsWith(';FORMULA_VISUAL'), dl[0]);
-      const fvOf = (ch) => { const l = dl.find((x) => x.split(';')[1] === ch); const m = l && l.match(/;"([^"]*)"$/); return m ? m[1] : null; };
+      assert.doesNotMatch((await sheet(w.files.diverge)).split('\r\n')[0], /FORMULA_VISUAL/, 'a fórmula fica na outra aba');
+      const dl = (await sheet(w.files.diverge, 'Fórmula Visual')).split('\r\n');
+      assert.equal(dl[0], 'CODCOLIGADA;CHAPA;CAMPOS DIVERGENTES;FORMULA_VISUAL');
+      assert.equal(dl.length, 3, 'só as linhas com fórmula (P2 e P4)');
+      const fvOf = (ch) => { const l = dl.find((x) => x.split(';')[1] === ch); return l ? l.split(';').slice(3).join(';') : null; };
       assert.equal(fvOf('P2'), "UPDATE PFUNC SET DATADEMISSAO = DATEFROMPARTS(2024, 10, 10) WHERE CODCOLIGADA = 1 AND CHAPA = N'P2' AND DATADEMISSAO IS NULL; IF @@ROWCOUNT <> 1 THROW 50001, N'PFUNC 1 P2 mudou no RM. Nada foi alterado.', 1;");
       assert.equal(fvOf('P4'), "UPDATE PFUNC SET CODSECAO = N'01' WHERE CODCOLIGADA = 1 AND CHAPA = N'P4' AND (CODSECAO IS NULL OR CODSECAO = N''); IF @@ROWCOUNT <> 1 THROW 50001, N'PFUNC 1 P4 mudou no RM. Nada foi alterado.', 1;");
       // as fórmulas rodam num RM de verdade (tabela com tipos, num esquema à parte): corrigem; repetidas, param e desfazem tudo

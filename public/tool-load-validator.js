@@ -91,8 +91,8 @@
   const SCOPE_DATE = { ate: 'até o dia', desde: 'a partir do dia' };
   const KIND_TXT = { text: 'texto', num: 'número', int: 'inteiro', date: 'data' };
   // SQL que rege a comparação de uma tabela (com as regras da tela, mesmo não salvas): só monta e mostra; nada executa.
-  async function showFolhaSql(table, ctx, work, scope) {
-    const r = await api('POST', `${BASE}/folha/sql`, { ...ctx, table, rules: { tables: work, scope } });
+  async function showFolhaSql(table, ctx, work, scope, rmDb) {
+    const r = await api('POST', `${BASE}/folha/sql`, { ...ctx, table, rules: { tables: work, scope, ...(rmDb ? { rmDb } : {}) } });
     const pre = h('pre', { class: 'code lv-sqlview' }, r.text);
     const info = [...(r.warnings || []).map((w) => h('li', { class: 'lv-warn-n' }, w)), ...(r.notes || []).map((n) => h('li', { class: 'muted' }, n))];
     const copy = h('button', { class: 'btn primary', type: 'button', onclick: () => navigator.clipboard.writeText(r.text).then(() => toast(`SQL de ${table} copiado: cole no SSMS.`, 'ok'), fail) }, 'Copiar SQL');
@@ -118,6 +118,13 @@
     function draw() {
       const work = JSON.parse(JSON.stringify(rules.tables || {}));
       const scope = JSON.parse(JSON.stringify(rules.scope || []));
+      // Banco do RM: só para escrever a Fórmula Visual dos campos marcados "corrigir no RM" (nada roda no RM pela ferramenta)
+      const db = { v: rules.rmDb || '' };
+      const dbSel = h('select', { title: 'Banco do RM do cliente: decide a sintaxe da Fórmula Visual (Oracle ou SQL Server)' }, [['', '— escolher —'], ['oracle', 'Oracle'], ['sqlserver', 'SQL Server']].map(([v, l]) => h('option', { value: v, selected: v === db.v }, l)));
+      dbSel.onchange = () => { db.v = dbSel.value; };
+      const dbHost = h('div', { class: 'lv-scope' }, h('div', { class: 'lv-rule-head' }, h('span', { class: 'lv-strong' }, 'Fórmula Visual de correção'), h('span', { class: 'muted small' }, 'campo marcado “corrigir no RM” ganha, no DIVERGE, o UPDATE que leva o RM ao valor da carga')),
+        h('label', { class: 'lv-field' }, h('span', null, 'Banco do RM'), dbSel),
+        h('p', { class: 'muted small' }, 'A ferramenta só escreve o texto (coluna FORMULA_VISUAL do DIVERGE): você roda na Fórmula Visual do RM, por coligada. Cada UPDATE pega uma linha pela chave e só altera se o RM ainda estiver como na cópia; senão o bloco para e nada é gravado. Marque só os campos em que o RM deve seguir a carga.'));
       // Escopo da migração: quais linhas do RM são da migração. Monta a condição por escolhas (nunca SQL da tela).
       const scHost = h('div', { class: 'lv-scope' });
       const drawScope = () => {
@@ -158,20 +165,27 @@
           drawFields(); drawEx();
         };
         const fieldCtl = (f) => {
-          const cur = (tr.fields && tr.fields[f.rm]) || { mode: f.mode };
+          const cur = { mode: f.mode, ...((tr.fields && tr.fields[f.rm]) || {}) };
+          if (!cur.mode) cur.mode = f.mode;
           const sel = h('select', { title: `RM ${f.rm} × carga “${f.src}”${f.key ? ' (chave)' : ''}${f.extra ? ` · campo a mais (${KIND_TXT[f.kind]})` : ''}` }, f.modes.map((m) => h('option', { value: m, selected: m === cur.mode }, MODE_TXT[m])));
           const tol = h('input', { type: 'text', class: 'lv-tol', value: cur.tol !== undefined ? String(cur.tol).replace('.', ',') : '0,01', title: 'Diferença aceita entre carga e RM (ex.: 0,01)' });
-          const wrap = h('label', { class: `lv-field${f.extra ? ' extra' : ''}` }, h('span', { class: 'mono', title: f.extra ? `Campo a mais: RM ${f.rm} × carga “${f.src}”` : null }, f.extra ? `+${f.rm}` : f.rm), sel, tol,
+          const fvBox = f.key ? null : h('input', { type: 'checkbox', checked: !!cur.fv, title: `Corrigir no RM: o DIVERGE ganha a Fórmula Visual que leva ${f.rm} do RM ao valor da carga` });
+          const fvLbl = fvBox ? h('span', { class: 'muted small', title: fvBox.title }, fvBox, ' corrigir') : null;
+          const wrap = h('label', { class: `lv-field${f.extra ? ' extra' : ''}` }, h('span', { class: 'mono', title: f.extra ? `Campo a mais: RM ${f.rm} × carga “${f.src}”` : null }, f.extra ? `+${f.rm}` : f.rm), sel, tol, fvLbl,
             f.extra ? h('button', { class: 'lv-x', type: 'button', title: `Tirar ${f.rm} da comparação`, onclick: (e) => { e.preventDefault(); removeExtra(f); } }, '×') : null);
           const sync = () => {
             tr.fields = tr.fields || {};
-            if (sel.value === f.mode) delete tr.fields[f.rm]; else tr.fields[f.rm] = sel.value === 'tolerancia' ? { mode: 'tolerancia', tol: tol.value } : { mode: sel.value };
+            if (fvBox) { fvBox.disabled = sel.value === 'ignorar'; if (fvBox.disabled) fvBox.checked = false; }
+            const o = sel.value === 'tolerancia' ? { mode: 'tolerancia', tol: tol.value } : sel.value !== f.mode ? { mode: sel.value } : {};
+            if (fvBox && fvBox.checked) o.fv = true;
+            if (Object.keys(o).length) tr.fields[f.rm] = o; else delete tr.fields[f.rm];
             tol.style.display = sel.value === 'tolerancia' ? '' : 'none';
-            wrap.classList.toggle('changed', sel.value !== f.mode || sel.value === 'tolerancia');
+            wrap.classList.toggle('changed', Object.keys(o).length > 0);
           };
-          sel.onchange = sync; tol.oninput = sync;
+          sel.onchange = sync; tol.oninput = sync; if (fvBox) fvBox.onchange = sync;
           tol.style.display = cur.mode === 'tolerancia' ? '' : 'none';
-          wrap.classList.toggle('changed', cur.mode !== f.mode || cur.mode === 'tolerancia');
+          if (fvBox) fvBox.disabled = cur.mode === 'ignorar';
+          wrap.classList.toggle('changed', cur.mode !== f.mode || cur.mode === 'tolerancia' || !!cur.fv);
           return wrap;
         };
         const exHost = h('div', { class: 'lv-excl' });
@@ -230,7 +244,7 @@
         const sqlBtn = h('button', { class: 'lv-link', type: 'button', title: 'Mostra o SQL desta comparação (consulta no RM, FALTA e DIVERGE) com as regras da tela', onclick: (e) => busy(e.currentTarget, () => {
           const ctx = ctxOf();
           if (!ctx.connectionId) throw new Error('Escolha a conexão da base de migração (passo 1).');
-          return showFolhaSql(t.table, { ...ctx, database: dbOf() }, work, scope);
+          return showFolhaSql(t.table, { ...ctx, database: dbOf() }, work, scope, db.v);
         }, '…') }, 'Ver SQL');
         drawFields(); drawEx(); drawFix();
         return h('div', { class: 'lv-rule' },
@@ -238,14 +252,14 @@
           fieldsHost, addHost, exHost, fixHost);
       });
       const save = h('button', { class: 'btn primary sm', type: 'button' }, 'Salvar regras');
-      save.onclick = () => busy(save, async () => { const r = await api('PUT', `${BASE}/folha/rules`, { database: dbOf(), rules: { tables: work, scope } }); rules = r.rules; setCount(); draw(); toast('Regras salvas para esta base.', 'ok'); });
+      save.onclick = () => busy(save, async () => { const r = await api('PUT', `${BASE}/folha/rules`, { database: dbOf(), rules: { tables: work, scope, ...(db.v ? { rmDb: db.v } : {}) } }); rules = r.rules; setCount(); draw(); toast('Regras salvas para esta base.', 'ok'); });
       const reset = h('button', { class: 'btn ghost sm', type: 'button' }, 'Voltar ao padrão');
       reset.onclick = () => busy(reset, async () => {
         if (!(await confirmDialog({ title: 'Voltar ao padrão', message: `Apagar os ajustes de comparação e o escopo da base ${dbOf()}? A comparação volta a ser a do modelo.`, okText: 'Voltar ao padrão' }))) return;
         const r = await api('PUT', `${BASE}/folha/rules`, { database: dbOf(), rules: { tables: {} } }); rules = r.rules; setCount(); draw();
       });
       host.replaceChildren(h('p', { class: 'muted small' }, 'Valem para a base ', h('b', null, dbOf()), '. A chave (PK do RM) é sempre comparada e separa FALTA (vai no TXT complementar) de DIVERGE (existe no RM com outro valor). Datas comparam o dia; em valores, vazio conta como 0.'),
-        scHost, h('div', { class: 'lv-rules-list' }, list), h('div', { class: 'inline' }, save, reset));
+        scHost, dbHost, h('div', { class: 'lv-rules-list' }, list), h('div', { class: 'inline' }, save, reset));
     }
     const el = h('details', { class: 'lv-rules', ontoggle: (e) => { if (e.currentTarget.open) load().catch(fail); } },
       h('summary', null, h('b', null, 'Regras de comparação'), count, h('span', { class: 'muted small' }, 'quem fez a migração, o que comparar em cada tabela, tolerâncias e linhas a ignorar')), host);
@@ -521,7 +535,7 @@
       const toggle = multi ? h('button', { class: 'lv-toggle', 'aria-expanded': String(open), onclick: () => { if (open) LV.vopen.delete(key); else LV.vopen.add(key); drawJob(); } }, `${open ? '▾' : '▸'} ${byC.length} coligadas`) : null;
       const out = [h('tr', { class: `lv-row ${tone(p)}` },
         h('td', null, h('span', { class: 'mono lv-strong' }, v.label), srcLine(v),
-          v.rmEmpty || (v.rules || []).length || info.length || v.excluded || v.dateFix || v.checks ? h('div', { class: 'lv-tags' },
+          v.rmEmpty || (v.rules || []).length || info.length || v.excluded || v.dateFix || v.checks || v.fv ? h('div', { class: 'lv-tags' },
             v.rmEmpty ? h('span', { class: 'lv-tag bad', title: 'O RM não tem linhas desta tabela nas coligadas escolhidas: toda a carga delas é FALTA' }, 'RM sem linhas') : null,
             (v.rules || []).length || v.excluded ? h('span', { class: 'lv-tag', title: [...(v.rules || []), v.excluded ? `${v.excluded} linha(s) da carga ignorada(s) pelas regras` : null].filter(Boolean).join('\n') }, 'regras') : null,
             info.length ? h('span', { class: 'lv-tag warn', title: info.join('\n') }, `⚠ ${info.length}`) : null,
@@ -531,7 +545,10 @@
               open ? `ajuste: ${N(x.pendente)} pendente(s)${x.outra ? ` · ${N(x.outra)} outra data` : ''}` : 'ajuste: tudo ajustado'); })() : null,
             v.checks ? h('span', { class: `lv-tag${v.checks.erros ? ' bad' : ''}`, title: [`Regras de importação: ${v.checks.rules} conferida(s) no RM e na carga.`, 'ERRO DA CARGA = vale no RM e não na carga (a importação perdeu ou trocou o dado). OBSERVAÇÃO = já veio assim na carga (dado de origem): aparece, mas não conta como erro.',
               ...v.checks.byRule.map((r) => `${r.label}: ${N(r.erros)} erro(s) · ${N(r.observacoes)} observação(ões)`)].join('\n') },
-            `regras: ${N(v.checks.erros)} erro(s) · ${N(v.checks.observacoes)} obs.`) : null) : null,
+            `regras: ${N(v.checks.erros)} erro(s) · ${N(v.checks.observacoes)} obs.`) : null,
+            v.fv ? h('span', { class: `lv-tag${v.fv.skipped ? ' warn' : ''}`, title: [`Fórmula Visual (${v.fv.db === 'oracle' ? 'Oracle' : 'SQL Server'}): corrige no RM ${v.fv.fields.join(', ')}.`, `${N(v.fv.rows)} UPDATE(s) na coluna FORMULA_VISUAL do Diverge${v.fv.skipped ? ` · ${N(v.fv.skipped)} não gerado(s): valor não reconhecido, corrigir à mão` : ''}.`,
+              ...v.fv.byColigada.map((c) => `coligada ${c.coligada}: ${N(c.rows)}`), v.fv.db === 'oracle' ? 'Rodar por coligada dentro de BEGIN … COMMIT; END;' : 'Rodar por coligada dentro de SET XACT_ABORT ON; BEGIN TRAN; … COMMIT;'].join('\n') },
+            `fórmula: ${N(v.fv.rows)}`) : null) : null,
           toggle || v.sqlText ? h('div', { class: 'lv-row-acts' }, toggle,
             v.sqlText ? h('button', { class: 'lv-toggle', title: 'Copia as consultas FALTA e DIVERGE desta execução (USE do banco + coligadas + regras), para rodar no SSMS', onclick: () => copyText(v.sqlText, `SQL de ${v.label} copiado: cole no SSMS.`) }, '⧉ Copiar SQL') : null) : null),
         h('td', { class: 'num' }, N(v.carga)), h('td', { class: 'num' }, N((v.carga || 0) - (v.missing || 0) - (v.cliente || 0))),

@@ -351,7 +351,7 @@ function mount(app, deps, base) {
     const r = await worker(conn, 'lv-validate', { items, coligadas }, { onProgress: (done, total, inf) => { job.current = `Validando ${inf && inf.table ? inf.table : ''} (${done}/${total})`; job.updatedAt = Date.now(); } });
     for (const v of r) {
       if (v.error) job.say(`[${v.label}] validação: ${v.skipped ? '' : 'ERRO '}${v.error}`);
-      else if (v.folha) job.say(`[${v.label}] carga ${v.carga} · falta ${v.falta} · diverge ${v.diverge}${v.cliente ? ` · do cliente ${v.cliente}` : ''}${v.excluded ? ` · ${v.excluded} ignorada(s) pelas regras` : ''}${v.dateFix ? ` · ajuste de data: ${v.dateFix.ajustado} ajustada(s), ${v.dateFix.pendente} pendente(s), ${v.dateFix.outra} com outra data, ${v.dateFix.falta} fora do RM` : ''}${v.checks ? ` · regras: ${v.checks.erros} erro(s) da carga, ${v.checks.observacoes} observação(ões)` : ''}${v.warnings.length ? ` · ATENÇÃO: ${v.warnings.join('; ')}` : ''}`);
+      else if (v.folha) job.say(`[${v.label}] carga ${v.carga} · falta ${v.falta} · diverge ${v.diverge}${v.cliente ? ` · do cliente ${v.cliente}` : ''}${v.excluded ? ` · ${v.excluded} ignorada(s) pelas regras` : ''}${v.dateFix ? ` · ajuste de data: ${v.dateFix.ajustado} ajustada(s), ${v.dateFix.pendente} pendente(s), ${v.dateFix.outra} com outra data, ${v.dateFix.falta} fora do RM` : ''}${v.fv ? ` · Fórmula Visual: ${v.fv.rows} linha(s)${v.fv.skipped ? `, ${v.fv.skipped} não gerada(s)` : ''}` : ''}${v.checks ? ` · regras: ${v.checks.erros} erro(s) da carga, ${v.checks.observacoes} observação(ões)` : ''}${v.warnings.length ? ` · ATENÇÃO: ${v.warnings.join('; ')}` : ''}`);
       else job.say(`[${v.label}] carga ${v.carga} · não subiu ${v.missing}${v.byColigada ? ` · ${v.byColigada.map((b) => `col. ${b.coligada}: ${b.missing}/${b.carga}`).join(' · ')}` : ''}`);
       if (v.folha && !v.error) { const d = defs.find((x) => x.table === v.label); v.rules = d ? F.describeRules(d.folha, rules) : []; if (v.cliente !== undefined) v.scope = F.describeScope(rules); }
     }
@@ -396,6 +396,12 @@ function mount(app, deps, base) {
             const x = v.dateFix;
             L.push(`  ${''.padEnd(32)} AJUSTE DE DATA (${x.field} pela ${x.table}): ${x.total} linha(s) da carga · ajustadas ${x.ajustado} · PENDENTES ${x.pendente} (RM ainda com a data provisória) · outra data ${x.outra} · fora do RM ${x.falta}${x.listed ? ' → AJUSTE_*.csv' : ''}`);
             if (x.byColigada.length > 1) for (const c of x.byColigada) L.push(`  ${''.padEnd(32)}   coligada ${c.coligada}: ajustadas ${c.ajustado} · pendentes ${c.pendente} · outra data ${c.outra} · fora do RM ${c.falta}`);
+          }
+          if (v.fv) {
+            const x = v.fv; const wrap = x.db === 'oracle' ? 'BEGIN … COMMIT; END;' : 'SET XACT_ABORT ON; BEGIN TRAN; … COMMIT;';
+            L.push(`  ${''.padEnd(32)} FÓRMULA VISUAL (${F.RM_DBS[x.db]}; corrige no RM: ${x.fields.join(', ')}): ${x.rows} UPDATE(s) na coluna FORMULA_VISUAL do DIVERGE_*.csv${x.skipped ? ` · ${x.skipped} NÃO GERADA(S) (valor não reconhecido: corrigir à mão)` : ''}`);
+            if (x.byColigada.length > 1) for (const c of x.byColigada) L.push(`  ${''.padEnd(32)}   coligada ${c.coligada}: ${c.rows} UPDATE(s)`);
+            if (x.rows) L.push(`  ${''.padEnd(32)}   Rodar por coligada dentro de ${wrap} — cada UPDATE pega 1 linha e só se o RM ainda estiver como na cópia; senão nada é gravado.`);
           }
           if (v.checks) {
             L.push(`  ${''.padEnd(32)} REGRAS DE IMPORTAÇÃO (${v.checks.rules} conferida(s)): ${v.checks.erros} ERRO(S) DA CARGA · ${v.checks.observacoes} observação(ões) — já veio assim na carga, não conta como erro${v.checks.erros + v.checks.observacoes ? ' → REGRAS_*.csv' : ''}`);

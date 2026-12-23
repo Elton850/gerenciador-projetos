@@ -19,6 +19,19 @@ const { httpError, str, uid } = require('../../util');
 const JSZip = require('jszip');
 const C = require('./catalog');
 const F = require('./folha');
+// Colunas de uma sentença simples "SELECT A, B AS C, T.D FROM ..." (nome ou apelido), na ordem; null se não der para ler com
+// segurança (expressão, *, subconsulta…) — aí valem só as colunas que vierem nas linhas.
+function selectCols(sql) {
+  const m = String(sql || '').match(/^\s*SELECT\s+(?:DISTINCT\s+)?([\s\S]*?)\s+FROM\s/i);
+  if (!m || /[()*'"]/.test(m[1])) return null;
+  const out = [];
+  for (const item of m[1].split(',')) {
+    const s = item.trim(); const a = s.match(/^(?:[A-Za-z_][\w]*\.)?[A-Za-z_][\w]*(?:\s+(?:AS\s+)?([A-Za-z_][\w]*))?$/i);
+    if (!a) return null;
+    out.push(a[1] || s.replace(/^.*\./, ''));
+  }
+  return out;
+}
 const S = require('./settings');
 const RM = require('./rm');
 
@@ -499,25 +512,30 @@ function mount(app, deps, base) {
         if (job.cancelRequested) { fetched.set(d.table, { error: 'cancelado antes de começar' }); continue; }
         const code = C.consultaCode(d.table); const col = C.partColumnOf(sys, d.table); const t0 = Date.now();
         try {
-          let columns = null; const rows = []; let bytes = 0;
+          // A API de Consulta SQL do RM deixa FORA do JSON o campo nulo: a linha só traz as colunas com valor. As colunas da
+          // cópia são as da sentença (na ordem dela) + qualquer outra que vier em alguma linha; campo ausente = NULL. (Antes
+          // vinham só da 1ª linha: coluna vazia nela sumia da cópia inteira, e o valor das outras linhas se perdia.)
+          const keyOf = new Map(); const order = [];
+          const addCol = (name) => { const u = String(name).toUpperCase(); if (!keyOf.has(u)) { keyOf.set(u, name); order.push(u); } };
+          for (const c of selectCols(sentences[i]) || []) addCol(c);
+          const raw = []; let bytes = 0;
           for (const [k, p] of parts.entries()) {
             if (job.cancelRequested) throw new Error(`cancelado na parte ${k + 1} de ${parts.length} (as partes já lidas foram descartadas)`);
             const tag = parts.length > 1 ? `${d.table} ${k + 1}/${parts.length}` : d.table;
             job.current = `RM: ${tag}`;
             const r = await RM.extract(rm, { table: d.table, code, sentence: C.partSql(sentences[i], col, p), coligada: params.coligada, codSistema: sys.codSistema, log: (m) => job.say(`[${tag}] ${m}`) });
-            if (r.rows.length) {
-              const cols = Object.keys(r.rows[0]);
-              if (!columns) columns = cols;
-              else if (cols.join('|') !== columns.join('|')) throw new Error(`a parte ${k + 1} veio com colunas diferentes das anteriores.`);
-            }
-            for (const o of r.rows) rows.push(columns.map((c) => cell(o[c])));
+            for (const o of r.rows) { for (const c of Object.keys(o)) addCol(c); raw.push(o); }
             bytes += r.bytes;
             if (parts.length > 1) job.say(`[${tag}] faixa ${C.partLabel(p)}: ${r.rows.length} linhas`);
             job.done++; job.updatedAt = Date.now();
           }
-          if (planRows[i] !== null && rows.length !== planRows[i]) throw new Error(`o RM devolveu ${rows.length} linhas e a conferência contou ${planRows[i]}: os dados mudaram desde a conferência. Confira de novo.`);
+          if (planRows[i] !== null && raw.length !== planRows[i]) throw new Error(`o RM devolveu ${raw.length} linhas e a conferência contou ${planRows[i]}: os dados mudaram desde a conferência. Confira de novo.`);
+          // chave da linha como veio do RM (maiúsculas/minúsculas podem variar entre linhas): procura sem diferenciar
+          const columns = order.map((u) => keyOf.get(u));
+          const rows = raw.map((o) => { const up = new Map(Object.keys(o).map((c) => [c.toUpperCase(), c])); return order.map((u) => (up.has(u) ? cell(o[up.get(u)]) : null)); });
+          raw.length = 0;
           const file = path.join(tmp, `${d.table}.json`);
-          fs.writeFileSync(file, JSON.stringify({ columns: columns || [], rows }));
+          fs.writeFileSync(file, JSON.stringify({ columns, rows }));
           fetched.set(d.table, { file, rows: rows.length });
           job.say(`[${d.table}] RM: ${rows.length} linhas em ${parts.length} parte(s), ${(bytes / 1e6).toFixed(1)} MB, ${((Date.now() - t0) / 1000).toFixed(1)} s`);
           audit.log({ action: 'lv-tabela-extraida', ...meta, tabela: d.table, consulta: code, linhas: rows.length, partes: parts.length });
@@ -668,4 +686,4 @@ function mount(app, deps, base) {
   });
 }
 
-module.exports = { mount };
+module.exports = { mount, selectCols };

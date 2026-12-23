@@ -79,7 +79,8 @@ function values(f, r, coligada, bump = false) {
     // só a coligada 1: 1 FALTA (TXT de 1 linha) + 1 DIVERGE (CSV com o campo divergente)
     for (const v of await val('c1', { coligadas: [1] })) {
       assert.deepEqual([v.carga, v.falta, v.diverge, v.scoped], [3, 1, 1, true], v.label);
-      assert.deepEqual(v.byColigada, [{ coligada: 1, carga: 3, missing: 2, falta: 1, diverge: 1 }], v.label);
+      assert.deepEqual(v.byColigada, [{ coligada: 1, carga: 3, missing: 2, falta: 1, diverge: 1, base: 3, inRm: 2 }], v.label);
+      assert.deepEqual([v.base, v.inRm], [3, 2], `${v.label}: NO RM conta a linha que diverge (só a FALTA sai)`);
       assert.equal(v.files.txt.length, 1, v.label);
       const txt = fs.readFileSync(v.files.txt[0].file, 'utf8');
       assert.equal(txt.split('\r\n').length, 2, `${v.label}: uma linha no TXT, CRLF`);
@@ -159,7 +160,8 @@ function values(f, r, coligada, bump = false) {
       // chave só da pessoa (PFUNC): a pessoa 3 está no RM (linha do cliente, igual à carga) → não falta
       const person = !t.fields.some((f) => f.key && !['CODCOLIGADA', 'CHAPA'].includes(f.rm));
       assert.deepEqual([v.carga, v.falta, v.diverge, v.cliente, v.clienteFalta, v.clienteDiverge, v.missing], dated ? [8, 2, 3, 2, 1, 1, 5] : person ? [8, 1, 3, 1, 0, 1, 4] : [8, 1, 3, 2, 1, 1, 4], v.label);
-      assert.deepEqual(v.byColigada, [{ coligada: 1, carga: 8, missing: v.missing, falta: v.falta, diverge: 3, cliente: v.cliente }], v.label);
+      assert.deepEqual(v.byColigada, [{ coligada: 1, carga: 8, missing: v.missing, falta: v.falta, diverge: 3, base: 8 - v.clienteFalta, inRm: 8 - v.clienteFalta - v.falta, cliente: v.cliente }], v.label);
+      assert.deepEqual([v.base, v.inRm], [8 - v.clienteFalta, 8 - v.clienteFalta - v.falta], `${v.label}: falta do cliente fora da base; divergência (do cliente ou não) conta como no RM`);
       assert.equal(await chapas(v.files.falta), dated ? '00004,00006' : '00006', v.label);
       assert.equal(await chapas(v.files.diverge), '00002,00007,00008', v.label);
       assert.equal(await chapas(v.files.cliente), person ? '00005' : '00003,00005', v.label);

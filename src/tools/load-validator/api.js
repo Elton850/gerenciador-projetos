@@ -396,15 +396,15 @@ function mount(app, deps, base) {
       L.push('', 'VALIDAÇÃO (carga × RM)', `  ${'TABELA'.padEnd(32)} ${'ORIGEM'.padEnd(28)} ${'CARGA'.padStart(8)} ${'NÃO SUBIU'.padStart(10)} ${'% NO RM'.padStart(8)}`);
       const folha = validation.filter((v) => v.folha && !v.error);
       if (folha.length) {
-        L.push(`  ${'(Folha: NÃO SUBIU = FALTA + DIVERGE. FALTA = chave não existe no RM → TXT complementar; DIVERGE = chave existe com outro valor → DIVERGE_*.xlsx)'}`);
+        L.push(`  ${'(Folha: NÃO SUBIU = FALTA = chave não existe no RM → TXT complementar. DIVERGE = chave existe no RM com outro valor → DIVERGE_*.xlsx: está no RM, conta na %, mas pede conferência)'}`);
         const sc = folha.find((v) => v.scope);
-        if (sc) L.push(`  (Escopo: é da migração a linha do RM com ${sc.scope}. DO CLIENTE = diferença de linha lançada por outro usuário; não entra na % nem no TXT → DO_CLIENTE_*.csv)`);
+        if (sc) L.push(`  (Escopo: é da migração a linha do RM com ${sc.scope}. DO CLIENTE = diferença de linha lançada por outro usuário → DO_CLIENTE_*.csv; a falta do cliente fica fora da % e do TXT)`);
       }
       for (const v of validation) {
         if (v.error) { L.push(`  ${v.label.padEnd(32)} ${String(v.source).padEnd(28)} ${v.skipped ? '' : 'ERRO: '}${v.error}`); continue; }
         if (v.folha) {
-          L.push(`  ${v.label.padEnd(32)} ${v.source.padEnd(28)} ${String(v.carga).padStart(8)} ${String(v.missing).padStart(10)} ${pct(v.carga - (v.cliente || 0), v.missing).padStart(8)}   falta ${v.falta} · diverge ${v.diverge}${v.cliente !== undefined ? ` · do cliente ${v.cliente}` : ''}${v.rmEmpty ? ' (RM sem linhas nas coligadas: nada desta carga subiu — tudo é FALTA)' : ''}`);
-          if (v.byColigada && v.byColigada.length > 1) for (const b of v.byColigada) L.push(`  ${''.padEnd(32)} ${`  coligada ${b.coligada}`.padEnd(28)} ${String(b.carga).padStart(8)} ${String(b.missing).padStart(10)} ${pct(b.carga - (b.cliente || 0), b.missing).padStart(8)}   falta ${b.falta} · diverge ${b.diverge}${b.cliente !== undefined ? ` · do cliente ${b.cliente}` : ''}`);
+          L.push(`  ${v.label.padEnd(32)} ${v.source.padEnd(28)} ${String(v.carga).padStart(8)} ${String(v.falta).padStart(10)} ${pct(v.base ?? v.carga, v.falta).padStart(8)}   falta ${v.falta} · diverge ${v.diverge}${v.cliente !== undefined ? ` · do cliente ${v.cliente}` : ''}${v.rmEmpty ? ' (RM sem linhas nas coligadas: nada desta carga subiu — tudo é FALTA)' : ''}`);
+          if (v.byColigada && v.byColigada.length > 1) for (const b of v.byColigada) L.push(`  ${''.padEnd(32)} ${`  coligada ${b.coligada}`.padEnd(28)} ${String(b.carga).padStart(8)} ${String(b.falta).padStart(10)} ${pct(b.base ?? b.carga, b.falta).padStart(8)}   falta ${b.falta} · diverge ${b.diverge}${b.cliente !== undefined ? ` · do cliente ${b.cliente}` : ''}`);
           if (v.dateFix) {
             const x = v.dateFix;
             L.push(`  ${''.padEnd(32)} AJUSTE DE DATA (${x.field} pela ${x.table}): ${x.total} linha(s) da carga · ajustadas ${x.ajustado} · PENDENTES ${x.pendente} (RM ainda com a data provisória) · outra data ${x.outra} · fora do RM ${x.falta}${x.listed ? ' → AJUSTE_*.csv' : ''}`);

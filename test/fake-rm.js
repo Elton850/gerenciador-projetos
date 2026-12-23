@@ -48,7 +48,9 @@ function createFakeRm() {
         if (fake.oracle && /COUNT_BIG|\[|\)\s+AS\s+Q\b|CONVERT\(|\bTOP\s|ISNULL\(|GETDATE\(/i.test(sentence)) {
           res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{"code":"FE011","message":"ORA-00936: missing expression","detailedMessage":"","helpUrl":"","details":null}'); return;
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(evaluate(sentence, fake.rows[code] || []))); return;
+        // como o RM real: campo nulo NÃO vai no JSON (a linha só traz as colunas com valor)
+        const out = evaluate(sentence, fake.rows[code] || []).map((o) => (o && typeof o === 'object' ? Object.fromEntries(Object.entries(o).filter(([, v]) => v !== null && v !== undefined)) : o));
+        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out)); return;
       }
       const op = String(req.headers.soapaction || '').split('/').pop();
       fake.ops.push(op);

@@ -210,7 +210,7 @@ db.runWorker = async (op, args, opts = {}) => {
   const id = { server: 'SRV', database: 'BASE_TESTE', login: 'migracao', version: 'teste' };
   if (op === 'tool:lv-precheck') return { identity: id, canCreate: true, canAlter: true, canInsert: true, canSelect: true, rm: Object.fromEntries(args.input.rmTables.map((t) => [t, sim.current[t] ?? null])), src: Object.fromEntries(args.input.sourceTables.map((t) => [t, 3])) };
   if (op === 'tool:lv-dump') { fs.writeFileSync(args.input.file, 'X\r\n'); return { rows: sim.current[args.input.table] || 0 }; }
-  if (op === 'tool:lv-replace') { const d = JSON.parse(fs.readFileSync(args.input.rowsFile, 'utf8')); assert.ok(args.input.allowed.includes(args.input.table)); opts.onProgress && opts.onProgress(d.rows.length, d.rows.length); return { rows: d.rows.length }; }
+  if (op === 'tool:lv-replace') { const d = JSON.parse(fs.readFileSync(args.input.rowsFile, 'utf8')); sim.written = { ...(sim.written || {}), [args.input.table]: d }; assert.ok(args.input.allowed.includes(args.input.table)); opts.onProgress && opts.onProgress(d.rows.length, d.rows.length); return { rows: d.rows.length }; }
   // validação simulada: devolve o que recebeu (coligadas, rmEmpty, skip) para os testes conferirem a ligação com a api
   if (op === 'tool:lv-validate') return args.input.items.map((i) => (i.skip ? { label: i.label, source: i.source, error: i.skip, skipped: true }
     : i.folha ? (() => {
@@ -624,14 +624,15 @@ test('Folha: TXT no layout do Hop — Double do Java, aspas só quando precisa, 
 test('API Folha: conferir → executar no sistema P, uma consulta por vez, PFFINANC em partes por ANOCOMP, sem complemento', async (t) => {
   fake.consultas.clear(); fake.ops.length = 0; fake.urls.length = 0; sim.calls.length = 0;
   fake.rows['ZMV.PFFINANC'] = [2021, 2022, 2023, 2024, 2025].flatMap((ano) => [1, 2].map((m) => ({ CODCOLIGADA: 7, CHAPA: '0001', ANOCOMP: ano, MESCOMP: m, NROPERIODO: 1, CODEVENTO: '001', DTPAGTO: `${ano}-0${m}-05 00:00:00`, REF: 30, VALOR: 1234.5, VALORORIGINAL: 1234.5 })));
-  fake.rows['ZMV.PFHSTNDP'] = [{ CODCOLIGADA: 7, CHAPA: '0001', DTMUDANCA: '2024-01-01 00:00:00', NRODEPENDIRRF: 1, NRODEPENDSALFAM: 0 }];
+  // 1ª linha com NRODEPENDSALFAM nulo: o RM real deixa o campo fora do JSON — a coluna não pode sumir da cópia
+  fake.rows['ZMV.PFHSTNDP'] = [{ CODCOLIGADA: 7, CHAPA: '0001', DTMUDANCA: '2024-01-01 00:00:00', NRODEPENDIRRF: 1, NRODEPENDSALFAM: null }, { CODCOLIGADA: 7, CHAPA: '0002', DTMUDANCA: '2024-02-01 00:00:00', NRODEPENDIRRF: 0, NRODEPENDSALFAM: 2 }];
   const limits = { ...C.LIMITS }; C.LIMITS.rowsPerPart = 4;
   t.after(() => Object.assign(C.LIMITS, limits));
   const conn = store.data.connections[0];
   const rmId = store.data.tools.loadValidator.rm[0].id;
   const out = fs.mkdtempSync(path.join(tmp, 'saida-'));
   const plan = await conferir({ system: 'folha', rmId, connectionId: conn.id, database: 'BASE_TESTE', coligada: 7, periods: '', tables: ['PFHSTNDP', 'PFFINANC'], outDir: out });
-  assert.deepEqual(plan.tables.map((x) => [x.table, x.rmRows, x.parts]), [['PFHSTNDP', 1, 1], ['PFFINANC', 10, 3]]);
+  assert.deepEqual(plan.tables.map((x) => [x.table, x.rmRows, x.parts]), [['PFHSTNDP', 2, 1], ['PFFINANC', 10, 3]]);
   assert.ok(!plan.warnings.some((w) => /não tem consulta de validação/.test(w)), plan.warnings.join(' | '));
   assert.deepEqual(plan.tables.map((x) => x.validations.map((v) => v.source)), [['ZMIGRA_PFHSTNDEP'], ['ZMIGRA_PFFINANC']]);
   assert.ok(fake.urls.every((u) => /\/0\/P\?context=CODCOLIGADA%3D7$/.test(u)), `sistema P e coligada 7: ${fake.urls.join(' ')}`);
@@ -639,7 +640,13 @@ test('API Folha: conferir → executar no sistema P, uma consulta por vez, PFFIN
   const go = await api('POST', `${B}/plans/${plan.planId}/execute`, { hash: plan.hash, authorized: true, confirmed: true });
   const job = await waitJob(go.json.jobId);
   assert.equal(job.status, 'done', JSON.stringify(job.log));
-  assert.deepEqual(job.result.extraction.map((e) => [e.table, e.rows]), [['PFHSTNDP', 1], ['PFFINANC', 10]]);
+  assert.deepEqual(job.result.extraction.map((e) => [e.table, e.rows]), [['PFHSTNDP', 2], ['PFFINANC', 10]]);
+  { // colunas da cópia = as da consulta (na ordem), mesmo com o campo fora do JSON na 1ª linha; ausente = NULL
+    const w = sim.written.PFHSTNDP; const at = w.columns.indexOf('NRODEPENDSALFAM');
+    assert.ok(at >= 0, `coluna mantida: ${w.columns.join(', ')}`);
+    assert.deepEqual(w.rows.map((r) => r[at]), [null, '2']);
+    assert.equal(w.columns[0].toUpperCase(), 'CODCOLIGADA');
+  }
   assert.ok(sequentialCycles(fake.ops), `uma consulta por vez (${fake.ops.join(', ')})`);
   assert.deepEqual(fake.sentences.filter((s) => s.includes('FROM PFFINANC')).map((s) => (s.match(/WHERE Q\.ANOCOMP (.*)$/) || [])[1]), ['BETWEEN 2021 AND 2022', 'BETWEEN 2023 AND 2024', 'BETWEEN 2025 AND 2025']);
   assert.equal(fake.consultas.size, 0, 'nada sobrou no RM');
@@ -802,6 +809,15 @@ test('API: RM sem linhas e sem cópia anterior não é erro (nada a gravar; vali
 });
 
 // ---------- Folha: PFUNC (regras de importação) e ajuste de data — regras puras, sem banco ----------
+test('extração: colunas da sentença do RM (nome, apelido, tabela.coluna); expressão ou * = só as que vierem nas linhas', () => {
+  const { selectCols } = require('../src/tools/load-validator/api');
+  assert.deepEqual(selectCols('SELECT\n  CODCOLIGADA,\n  CHAPA,\n  FIMPRAZOCONTR\nFROM PFUNC\nWHERE CODCOLIGADA = 1'), ['CODCOLIGADA', 'CHAPA', 'FIMPRAZOCONTR']);
+  assert.deepEqual(selectCols('SELECT F.CHAPA, F.NOME AS NOMEFUNC FROM PFUNC F'), ['CHAPA', 'NOMEFUNC']);
+  assert.equal(selectCols('SELECT * FROM PFUNC'), null);
+  assert.equal(selectCols('SELECT COUNT(*) AS N FROM PFUNC'), null);
+  assert.equal(selectCols('nada'), null);
+});
+
 test('folha: DIVERGE em planilha — gravada em fluxo, aba cheia continua na seguinte, sem caractere que quebra o arquivo', async () => {
   const X = require('../src/tools/load-validator/xlsx-out');
   const ExcelJS = require('exceljs');

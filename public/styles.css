@@ -1848,6 +1848,54 @@ p.lv-callout { padding-left: 12px; }
 .lv-scope-prev .mono { overflow-wrap: anywhere; }
 pre.code.lv-sqlview { max-height: 60vh; }
 
+/* Validação de Carga — respiro e alinhamento (v1.35.0). Escala de espaço: 4 · 8 · 12 · 16 · 20 · 24 px. */
+.lv-flow { gap: 20px; }
+.lv-section { gap: 16px; padding: 20px 24px; }
+.lv-head { gap: 14px; }
+.lv-grid { gap: 16px 24px; }
+.lv-kv { gap: 8px 24px; line-height: 1.5; }
+.lv-tablewrap { border-radius: 10px; }
+.lv-table th { padding: 10px 14px; }
+.lv-table td { padding: 10px 14px; vertical-align: middle; }
+.lv-row-sub > td { padding-top: 7px; padding-bottom: 7px; }
+.lv-auth { padding: 14px 16px; line-height: 1.5; }
+.lv-actions, .lv-section > .inline { gap: 12px; }
+.lv-groups { gap: 14px; }
+.lv-group { padding: 10px 14px 14px; }
+.lv-group-items { gap: 4px; }
+.lv-tbl { padding: 6px 8px; }
+.lv-box { gap: 10px; padding: 14px 16px; }
+.lv-callout { padding: 12px 14px 12px 30px; } p.lv-callout { padding-left: 14px; }
+
+/* Regras de comparação: cartões com respiro; cada campo numa linha alinhada (nome · modo · tolerância · corrigir) */
+.lv-rules { padding: 12px 16px; border-radius: 10px; }
+.lv-rules[open] > summary { padding-bottom: 4px; }
+.lv-rules-body { gap: 16px; margin-top: 12px; }
+.lv-rules-list { grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 16px; align-items: start; }
+.lv-rule { gap: 12px; padding: 14px 16px; border-radius: 10px; background: var(--s0); }
+.lv-rule.wide { grid-column: 1 / -1; }
+.lv-rule-head { gap: 6px 10px; align-items: center; }
+.lv-rule-tools { gap: 14px; align-items: center; }
+.lv-filter { width: 13em; flex: none; font-size: 12px; padding: 4px 8px; height: auto; }
+.lv-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.lv-rule.wide .lv-fields { grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 6px 14px; }
+.lv-field { display: grid; grid-template-columns: minmax(0, 1fr) auto 6.5em auto; align-items: center; gap: 10px; padding: 3px 8px 3px 10px; border-radius: 6px; font-size: 12.5px; min-height: 32px; }
+.lv-mode { display: inline-flex; align-items: center; gap: 6px; justify-self: end; }
+.lv-field .lv-x { grid-column: 4; }
+.lv-field[hidden] { display: none; }
+.lv-field > .lv-field-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lv-field select { width: 10.5em; font-size: 12px; padding: 3px 6px; }
+.lv-field input.lv-tol { width: 5.5em; padding: 3px 6px; }
+.lv-fv { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; cursor: pointer; white-space: nowrap; }
+.lv-fv input { margin: 0; }
+.lv-fv:has(input:checked) { color: var(--text); font-weight: 600; }
+.lv-fv:has(input:disabled) { opacity: .45; cursor: not-allowed; }
+.lv-field.changed { outline: 0; box-shadow: inset 0 0 0 1px var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--s2)); }
+.lv-excl, .lv-add { gap: 8px; }
+.lv-excl-row { gap: 8px; }
+.lv-scope { gap: 10px; padding: 14px 16px; border-radius: 10px; }
+@media (max-width: 720px) { .lv-section { padding: 16px; } .lv-rules-list, .lv-rule.wide .lv-fields { grid-template-columns: minmax(0, 1fr); } .lv-field select { width: 9em; } }
+
 /* Backup: partes e horários (v1.30.0) */
 .bk-parts { gap: 4px; }
 .bk-parts label { align-items: baseline; flex-wrap: nowrap; }

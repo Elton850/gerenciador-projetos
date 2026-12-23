@@ -816,7 +816,7 @@ test('folha: DIVERGE em planilha — gravada em fluxo, aba cheia continua na seg
     const wb = new ExcelJS.Workbook(); await wb.xlsx.readFile(file);
     assert.deepEqual(wb.worksheets.map((w) => [w.name, w.rowCount]), [['Diverge', 3], ['Diverge (2)', 2], ['Fórmula Visual', 2]]);
     const d = wb.getWorksheet('Diverge');
-    assert.deepEqual(d.getRow(1).values.slice(1), ['CODCOLIGADA', 'CHAPA', 'A', 'B']); assert.equal(d.getRow(1).font.bold, true);
+    assert.deepEqual(d.getRow(1).values.slice(1), ['CODCOLIGADA', 'CHAPA', 'A', 'B']); assert.equal(d.getRow(1).getCell(1).font.bold, true); assert.equal(d.getRow(1).getCell(1).fill.fgColor.argb, 'FF002233', 'cabeçalho no azul-marinho TOTVS');
     assert.equal(d.getRow(2).getCell(2).value, '000001', 'código com zero à esquerda fica texto');
     assert.equal(d.getRow(2).getCell(4).value, 'ab', 'caractere de controle sai');
     assert.equal(wb.getWorksheet('Diverge (2)').getRow(2).getCell(1).value, '2', 'cada aba com o cabeçalho');

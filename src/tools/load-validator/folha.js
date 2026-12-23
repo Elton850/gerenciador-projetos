@@ -574,6 +574,8 @@ function build(model, { zCols, rmCols = [], coligadas = null, rules = null, rmEm
   const txt = { columns: txtCols.map((c) => c.name), index: txtCols.map((c) => outColumns.indexOf(c.name)), kinds, pending: bad.length ? `tipo sem conversão conferida para o TXT: ${bad.map((c) => `${c.name} (${c.type})`).join(', ')}` : null };
   return { sql, outColumns, txt, checks, dateFix: fix ? { field: fix.u.f.rm, table: fix.df.table, columns: ['SITUACAO', `RM ${fix.u.f.rm}`, ...fix.cols] } : null, keyCols: keys.map((u) => u.f.rm), compared: vals.map((u) => (u.mode === 'exato' ? u.f.rm : `${u.f.rm} (${u.mode === 'tolerancia' ? `±${String(u.tol).replace('.', ',')}` : MODE_LABEL[u.mode]})`)), warnings, notes, scoped: !!(zColig && cols), owner: !!owner,
     divColumns: ['CAMPOS DIVERGENTES', ...vals.map((u) => `RM ${u.f.rm}`), ...(owner ? owner.cols.map((x) => `RM ${x.rm}`) : [])],
+    // para o resumo do DIVERGE: de cada campo comparado, a coluna da carga (no layout) e a posição do valor do RM
+    divMap: { keys: keys.map((u) => ({ rm: u.f.rm, src: u.f.rm === 'CODCOLIGADA' ? null : u.z.name })), fields: vals.map((u) => ({ rm: u.f.rm, src: u.z.name, kind: u.f.kind })), fv: fvOn.map((u) => u.f.rm) },
     fv: fvOn.length && sql.diverge ? { db: fvDb, table: def.table, keys: keys.map((u) => ({ rm: u.f.rm, kind: u.f.rm === 'CODCOLIGADA' ? 'int' : u.f.kind })), fields: fvOn.map((u) => ({ rm: u.f.rm, kind: u.f.kind })) } : null };
 }
 

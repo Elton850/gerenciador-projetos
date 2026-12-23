@@ -16,14 +16,14 @@
 
   async function render(main, tool) {
     MAIN = main; TOOL = tool;
-    main.replaceChildren(h('div', { class: 'page' }, h('div', { class: 'empty' }, 'Carregando…')));
+    fill(main, h('div', { class: 'page' }, h('div', { class: 'empty' }, 'Carregando…')));
     try {
       const [st, conns] = await Promise.all([api('GET', `${BASE}/state`), api('GET', '/api/connections')]);
       LV.state = st; LV.conns = conns;
       if (!LV.inited) { LV.system = st.last.system || 'educacional'; LV.inited = true; } // depois, a aba escolhida vale até sair da tela
-    } catch (e) { main.replaceChildren(h('div', { class: 'page' }, h('div', { class: 'empty' }, e.message))); return; }
+    } catch (e) { fill(main, h('div', { class: 'page' }, h('div', { class: 'empty' }, e.message))); return; }
     const sys = LV.state.systems.find((s) => s.id === LV.system) || LV.state.systems[0];
-    main.replaceChildren(h('div', { class: 'page lv-page' },
+    fill(main, h('div', { class: 'page lv-page' },
       h('div', { class: 'page-head' }, h('div', { class: 'grow' },
         h('a', { class: 'link-quiet small', href: '#/tools' }, '← Ferramentas Auxiliares'),
         h('h1', null, tool ? tool.name : 'Validação de Carga'),
@@ -38,6 +38,8 @@
     h('div', { class: 'lv-head' }, h('span', { class: 'lv-step' }, String(n)), h('div', { class: 'grow' }, h('h2', null, title), sub ? h('div', { class: 'muted small' }, sub) : null), badge), ...content);
 
   // Grupos de tabelas (só apresentação): nome do grupo e descrição curta de cada tabela do RM. Tabela fora dos grupos → "Outras".
+  // replaceChildren do DOM escreve “null” para filho nulo: este filtra null/undefined/false (como o h())
+  const fill = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false));
   const GROUPS = {
     folha: [
       ['Funcionários', [['PFUNC', 'Funcionários (cadastro e regras de importação)'], ['PFDEPEND', 'Dependentes']]],
@@ -110,7 +112,7 @@
     const setCount = () => { const n = Object.keys(rules.tables || {}).length; const sc = (rules.scope || []).length; count.textContent = [sc ? 'escopo ligado' : null, n ? `${n} tabela(s) ajustada(s)` : null].filter(Boolean).join(' · ') || 'padrão'; count.classList.toggle('on', n + sc > 0); };
     async function load(force) {
       const db = dbOf();
-      if (!db) { rules = { tables: {} }; loadedFor = null; setCount(); host.replaceChildren(h('p', { class: 'muted small' }, 'Informe o banco da base de migração (passo 1): as regras valem por base.')); return; }
+      if (!db) { rules = { tables: {} }; loadedFor = null; setCount(); fill(host, h('p', { class: 'muted small' }, 'Informe o banco da base de migração (passo 1): as regras valem por base.')); return; }
       if (!force && loadedFor === db) return;
       const r = await api('GET', `${BASE}/folha/rules?database=${encodeURIComponent(db)}`);
       rules = r.rules || { tables: {} }; loadedFor = db; setCount(); draw();
@@ -132,7 +134,7 @@
         const list = (c) => (Array.isArray(c.values) ? c.values : String(c.values || '').split(/[,;\n]+/)).map((v) => String(v).trim()).filter(Boolean);
         const sync = () => {
           const ok = scope.filter((c) => list(c).length);
-          prev.replaceChildren(...(ok.length ? ['É da migração: ', h('span', { class: 'mono' }, ok.map((c) => {
+          fill(prev, ...(ok.length ? ['É da migração: ', h('span', { class: 'mono' }, ok.map((c) => {
             const v = list(c); const s = (x) => `'${x}'`;
             return c.op === 'prefixo' ? `(${v.map((x) => `${c.field} LIKE '${x}%'`).join(' OR ')})` : c.op === 'ate' ? `${c.field} <= ${s(v[0])}` : c.op === 'desde' ? `${c.field} >= ${s(v[0])}` : `${c.field} ${c.op === 'nao' ? 'NOT IN' : 'IN'} (${v.map(s).join(', ')})`;
           }).join(' AND ')), '. O resto é do cliente.'] : ['Sem escopo: toda diferença conta como da migração.']));
@@ -148,7 +150,7 @@
             h('button', { class: 'lv-link', type: 'button', onclick: () => { scope.splice(i, 1); drawScope(); } }, 'remover'));
         });
         sync();
-        scHost.replaceChildren(...[h('div', { class: 'lv-rule-head' }, h('span', { class: 'lv-strong' }, 'Escopo da migração'), h('span', { class: 'muted small' }, 'separa o que o cliente lançou no RM depois da carga')),
+        fill(scHost, ...[h('div', { class: 'lv-rule-head' }, h('span', { class: 'lv-strong' }, 'Escopo da migração'), h('span', { class: 'muted small' }, 'separa o que o cliente lançou no RM depois da carga')),
           ...rowsOf, scope.length < 4 ? h('button', { class: 'lv-link', type: 'button', onclick: () => { scope.push({ field: 'RECCREATEDBY', op: 'em', values: '' }); drawScope(); } }, scope.length ? '+ condição…' : '+ definir quem fez a migração…') : null, prev,
           scope.length ? h('p', { class: 'muted small' }, 'Diferença em linha de outro usuário, e falta de quem tem lançamento de outro usuário no mesmo mês, viram “Do cliente”: aparecem à parte e não entram na % nem no TXT. Linha sem usuário gravado continua contando. Ao ligar o escopo ou usar um campo novo, extraia do RM de novo; trocar só o valor não exige nova extração. Salve as regras antes de validar.') : null].filter(Boolean));
       };
@@ -170,8 +172,8 @@
           const sel = h('select', { title: `RM ${f.rm} × carga “${f.src}”${f.key ? ' (chave)' : ''}${f.extra ? ` · campo a mais (${KIND_TXT[f.kind]})` : ''}` }, f.modes.map((m) => h('option', { value: m, selected: m === cur.mode }, MODE_TXT[m])));
           const tol = h('input', { type: 'text', class: 'lv-tol', value: cur.tol !== undefined ? String(cur.tol).replace('.', ',') : '0,01', title: 'Diferença aceita entre carga e RM (ex.: 0,01)' });
           const fvBox = f.key ? null : h('input', { type: 'checkbox', checked: !!cur.fv, title: `Corrigir no RM: o DIVERGE ganha a Fórmula Visual que leva ${f.rm} do RM ao valor da carga` });
-          const fvLbl = fvBox ? h('span', { class: 'muted small', title: fvBox.title }, fvBox, ' corrigir') : null;
-          const wrap = h('label', { class: `lv-field${f.extra ? ' extra' : ''}` }, h('span', { class: 'mono', title: f.extra ? `Campo a mais: RM ${f.rm} × carga “${f.src}”` : null }, f.extra ? `+${f.rm}` : f.rm), sel, tol, fvLbl,
+          const fvLbl = fvBox ? h('label', { class: 'lv-fv', title: fvBox.title }, fvBox, h('span', null, 'corrigir')) : h('span', { class: 'lv-fv' });
+          const wrap = h('div', { class: `lv-field${f.extra ? ' extra' : ''}`, 'data-rm': f.rm }, h('span', { class: 'mono lv-field-name', title: f.extra ? `Campo a mais: RM ${f.rm} × carga “${f.src}”` : `RM ${f.rm} × carga “${f.src}”` }, f.extra ? `+${f.rm}` : f.rm), h('span', { class: 'lv-mode' }, sel, tol), fvLbl,
             f.extra ? h('button', { class: 'lv-x', type: 'button', title: `Tirar ${f.rm} da comparação`, onclick: (e) => { e.preventDefault(); removeExtra(f); } }, '×') : null);
           const sync = () => {
             tr.fields = tr.fields || {};
@@ -191,7 +193,7 @@
         const exHost = h('div', { class: 'lv-excl' });
         const drawEx = () => {
           const ex = tr.exclude || (tr.exclude = []);
-          exHost.replaceChildren(...ex.map((e, i) => {
+          fill(exHost, ...ex.map((e, i) => {
             const fsel = h('select', null, allFields().map((f) => h('option', { value: f.rm, selected: f.rm === e.field }, f.rm)));
             const vals = h('input', { type: 'text', value: Array.isArray(e.values) ? e.values.join(', ') : (e.values || ''), placeholder: 'valores separados por vírgula' });
             fsel.onchange = () => { e.field = fsel.value; }; vals.oninput = () => { e.values = vals.value; };
@@ -204,17 +206,17 @@
         const dateFields = () => allFields().filter((f) => !f.key && f.kind === 'date');
         const drawFix = () => {
           const fx = tr.dateFix;
-          if (!fx) { fixHost.replaceChildren(dateFields().length ? h('button', { class: 'lv-link', type: 'button', title: 'Quando a carga subiu com uma data provisória e uma tabela da base guarda, por chave, a data provisória e a correta', onclick: () => { tr.dateFix = { field: dateFields()[0].rm, table: '', wrong: '', right: '' }; drawFix(); } }, '+ ajuste de data…') : ''); return; }
+          if (!fx) { fill(fixHost, dateFields().length ? h('button', { class: 'lv-link', type: 'button', title: 'Quando a carga subiu com uma data provisória e uma tabela da base guarda, por chave, a data provisória e a correta', onclick: () => { tr.dateFix = { field: dateFields()[0].rm, table: '', wrong: '', right: '' }; drawFix(); } }, '+ ajuste de data…') : ''); return; }
           const fsel = h('select', null, dateFields().map((f) => h('option', { value: f.rm, selected: f.rm === fx.field }, f.rm)));
           const inp = (k, ph, w) => { const i = h('input', { type: 'text', class: 'mono', value: fx[k] || '', placeholder: ph, maxlength: 128, style: `width:${w}` }); i.oninput = () => { fx[k] = i.value; }; return i; };
           fsel.onchange = () => { fx.field = fsel.value; };
-          fixHost.replaceChildren(h('div', { class: 'lv-excl-row' }, h('span', { class: 'small muted' }, 'Ajuste de data:'), fsel, h('span', { class: 'small muted' }, 'pela tabela'), inp('table', 'tabela de apoio na base', '14em'),
+          fill(fixHost, h('div', { class: 'lv-excl-row' }, h('span', { class: 'small muted' }, 'Ajuste de data:'), fsel, h('span', { class: 'small muted' }, 'pela tabela'), inp('table', 'tabela de apoio na base', '14em'),
             h('span', { class: 'small muted' }, 'provisória'), inp('wrong', 'coluna', '10em'), h('span', { class: 'small muted' }, 'correta'), inp('right', 'coluna', '10em'),
             h('button', { class: 'lv-link', type: 'button', onclick: () => { delete tr.dateFix; drawFix(); } }, 'remover')),
           h('p', { class: 'muted small' }, 'A tabela de apoio precisa das colunas da chave com os nomes do RM. No RM: data correta = ajustada; data provisória = pendente (não conta como DIVERGE); outra data = DIVERGE. Só leitura: nada é alterado no RM.'));
         };
         const fieldsHost = h('div', { class: 'lv-fields' });
-        const drawFields = () => fieldsHost.replaceChildren(...allFields().filter((f) => !f.key || f.modes.length > 1).map(fieldCtl));
+        const drawFields = () => fill(fieldsHost, ...allFields().filter((f) => !f.key || f.modes.length > 1).map(fieldCtl));
         // + campo: colunas da carga que o modelo não usa (lidas da base, só leitura), com sugestão de coluna do RM e tipo.
         const addHost = h('div', { class: 'lv-add' });
         const openAdd = () => busy(addBtn, async () => {
@@ -223,7 +225,7 @@
           const r = await api('POST', `${BASE}/folha/columns`, { ...ctx, database: dbOf(), table: t.table });
           const taken = new Set(extra.map((e) => e.src.toLowerCase()));
           const free = r.zCols.filter((c) => !c.used && !taken.has(c.name.toLowerCase()));
-          if (!free.length) { addHost.replaceChildren(h('span', { class: 'muted small' }, `Todas as colunas de ${r.source} já são comparadas.`)); return; }
+          if (!free.length) { fill(addHost, h('span', { class: 'muted small' }, `Todas as colunas de ${r.source} já são comparadas.`)); return; }
           const zSel = h('select', null, h('option', { value: '' }, `coluna da carga (${free.length})…`), free.map((c, i) => h('option', { value: String(i) }, `${c.name} · ${c.type}`)));
           const rmIn = h('input', { type: 'text', class: 'mono lv-rmcol', placeholder: 'coluna no RM', maxlength: 64, list: `lv-rmcols-${t.table}` });
           const dl = h('datalist', { id: `lv-rmcols-${t.table}` }, (r.rmCols || []).filter((c) => !c.used).map((c) => h('option', { value: c.name.toUpperCase() })));
@@ -234,10 +236,10 @@
             if (!c) return toast('Escolha a coluna da carga.', 'error');
             if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(rm)) return toast('Coluna do RM: letras, números e _ (começa com letra).', 'error');
             if (allFields().some((f) => f.rm === rm)) return toast(`${rm} já é comparado nesta tabela.`, 'error');
-            extra.push({ rm, src: c.name, kind: kSel.value }); addHost.replaceChildren(); drawFields(); drawEx();
+            extra.push({ rm, src: c.name, kind: kSel.value }); fill(addHost); drawFields(); drawEx();
           } }, 'Adicionar');
-          addHost.replaceChildren(h('div', { class: 'lv-excl-row' }, h('span', { class: 'small muted' }, 'Comparar'), zSel, h('span', { class: 'small muted' }, 'com o RM'), rmIn, dl, kSel, ok,
-            h('button', { class: 'lv-link', type: 'button', onclick: () => addHost.replaceChildren() }, 'cancelar')),
+          fill(addHost, h('div', { class: 'lv-excl-row' }, h('span', { class: 'small muted' }, 'Comparar'), zSel, h('span', { class: 'small muted' }, 'com o RM'), rmIn, dl, kSel, ok,
+            h('button', { class: 'lv-link', type: 'button', onclick: () => fill(addHost) }, 'cancelar')),
           h('p', { class: 'muted small' }, r.rmCopy ? 'Entra na próxima extração (Conferir → Executar); até lá a validação avisa que a cópia do RM não tem a coluna.' : 'A cópia do RM ainda não existe nesta base: o campo entra na primeira extração.'));
         }, '…');
         const addBtn = h('button', { class: 'lv-link', type: 'button', title: 'Comparar mais uma coluna da carga com uma coluna do RM (campo de valor)', onclick: () => openAdd() }, '+ campo…');
@@ -247,8 +249,11 @@
           return showFolhaSql(t.table, { ...ctx, database: dbOf() }, work, scope, db.v);
         }, '…') }, 'Ver SQL');
         drawFields(); drawEx(); drawFix();
-        return h('div', { class: 'lv-rule' },
-          h('div', { class: 'lv-rule-head' }, h('span', { class: 'mono lv-strong' }, t.table), h('span', { class: 'muted small' }, `${t.title} · chave ${keys.map((f) => f.rm).join(' + ')}`), h('span', { class: 'lv-rule-tools' }, extra.length < 15 ? addBtn : null, sqlBtn)),
+        const wide = allFields().length > 12;
+        const filter = wide ? h('input', { type: 'search', class: 'lv-filter', placeholder: 'filtrar campo…', 'aria-label': `Filtrar campos de ${t.table}`,
+          oninput: (e) => { const q = e.currentTarget.value.trim().toUpperCase(); for (const el of fieldsHost.children) el.hidden = !!q && !String(el.dataset.rm || '').includes(q); } }) : null;
+        return h('div', { class: `lv-rule${wide ? ' wide' : ''}` },
+          h('div', { class: 'lv-rule-head' }, h('span', { class: 'mono lv-strong' }, t.table), h('span', { class: 'muted small' }, `${t.title} · chave ${keys.map((f) => f.rm).join(' + ')}`), h('span', { class: 'lv-rule-tools' }, filter, extra.length < 15 ? addBtn : null, sqlBtn)),
           fieldsHost, addHost, exHost, fixHost);
       });
       const save = h('button', { class: 'btn primary sm', type: 'button' }, 'Salvar regras');
@@ -258,7 +263,7 @@
         if (!(await confirmDialog({ title: 'Voltar ao padrão', message: `Apagar os ajustes de comparação e o escopo da base ${dbOf()}? A comparação volta a ser a do modelo.`, okText: 'Voltar ao padrão' }))) return;
         const r = await api('PUT', `${BASE}/folha/rules`, { database: dbOf(), rules: { tables: {} } }); rules = r.rules; setCount(); draw();
       });
-      host.replaceChildren(h('p', { class: 'muted small' }, 'Valem para a base ', h('b', null, dbOf()), '. A chave (PK do RM) é sempre comparada e separa FALTA (vai no TXT complementar) de DIVERGE (existe no RM com outro valor). Datas comparam o dia; em valores, vazio conta como 0.'),
+      fill(host, h('p', { class: 'muted small' }, 'Valem para a base ', h('b', null, dbOf()), '. A chave (PK do RM) é sempre comparada e separa FALTA (vai no TXT complementar) de DIVERGE (existe no RM com outro valor). Datas comparam o dia; em valores, vazio conta como 0.'),
         scHost, dbHost, h('div', { class: 'lv-rules-list' }, list), h('div', { class: 'inline' }, save, reset));
     }
     const el = h('details', { class: 'lv-rules', ontoggle: (e) => { if (e.currentTarget.open) load().catch(fail); } },
@@ -280,7 +285,7 @@
       h('button', { class: 'btn', onclick: (e) => busy(e.currentTarget, async () => {
         if (!rmSel.value) throw new Error('Escolha uma conexão do RM.');
         const r = await api('POST', `${BASE}/rm/${rmSel.value}/test`);
-        rmStatus.replaceChildren(r.ok ? pill('ok', `Conectado (${r.ms} ms)`) : pill('overdue', 'Falhou', r.error), r.ok ? null : h('span', null, ` ${r.error}`));
+        fill(rmStatus, r.ok ? pill('ok', `Conectado (${r.ms} ms)`) : pill('overdue', 'Falhou', r.error), r.ok ? null : h('span', null, ` ${r.error}`));
         LV.tested.rm = r.ok ? rmSel.value : null; refresh();
       }, 'Testando…') }, 'Testar'),
       h('button', { class: 'btn ghost', onclick: async () => {
@@ -296,7 +301,7 @@
     const baseStatus = h('span', { class: 'muted small' });
     const testBase = h('button', { class: 'btn', onclick: (e) => busy(e.currentTarget, async () => {
       const r = await api('POST', `${BASE}/base/test`, { connectionId: connSel.value, database: dbIn.value.trim() });
-      baseStatus.replaceChildren(r.ok ? pill('ok', `Conectado como ${r.login}`) : pill('overdue', 'Falhou', r.error),
+      fill(baseStatus, r.ok ? pill('ok', `Conectado como ${r.login}`) : pill('overdue', 'Falhou', r.error),
         r.ok ? h('span', null, ` · ${r.connectedTo} · ${r.database}${r.canCreate && r.canAlter && r.canInsert ? ' · pode criar/gravar tabelas' : ' · SEM permissão para criar/gravar tabelas'}`) : h('span', null, ` ${r.error}`));
       LV.tested.base = r.ok ? `${connSel.value}|${dbIn.value.trim()}` : null; refresh();
     }, 'Testando…') }, 'Testar');
@@ -345,11 +350,11 @@
     LV.tested = LV.tested || {};
     function refresh() {
       const cols = parseColigadas(colIn.value);
-      colInfo.replaceChildren(...(cols.error ? [h('span', { class: 'lv-colerr' }, cols.error)]
+      fill(colInfo, ...(cols.error ? [h('span', { class: 'lv-colerr' }, cols.error)]
         : cols.list.length ? [h('span', { class: 'muted small' }, `${cols.list.length} coligada(s):`), ...cols.list.map((c) => h('span', { class: 'lv-colchip' }, String(c)))] : []));
       const connOk = !!(rmSel.value && connSel.value && dbIn.value.trim());
       const tested = LV.tested.rm === rmSel.value && LV.tested.base === `${connSel.value}|${dbIn.value.trim()}`;
-      badge1.replaceChildren(connOk ? pill('ok', tested ? 'Testado' : 'Escolhido', tested ? 'RM e base testados nesta tela' : 'Conexões escolhidas (use Testar para conferir)') : pill('soon', 'Falta escolher'));
+      fill(badge1, connOk ? pill('ok', tested ? 'Testado' : 'Escolhido', tested ? 'RM e base testados nesta tela' : 'Conexões escolhidas (use Testar para conferir)') : pill('soon', 'Falta escolher'));
       const miss = [];
       if (!rmSel.value) miss.push('conexão do RM');
       if (!connSel.value || !dbIn.value.trim()) miss.push('base de migração');
@@ -357,7 +362,7 @@
       if (!chosen.size) miss.push('tabelas');
       if (!outF.get()) miss.push('pasta de saída');
       const p2 = !cols.error && cols.list.length && chosen.size && outF.get();
-      badge2.replaceChildren(p2 ? pill('ok', `${chosen.size} tabela(s) · ${cols.list.length} coligada(s)`) : pill('soon', 'Falta preencher'));
+      fill(badge2, p2 ? pill('ok', `${chosen.size} tabela(s) · ${cols.list.length} coligada(s)`) : pill('soon', 'Falta preencher'));
       conferir.disabled = miss.length > 0;
       soValidar.disabled = !connSel.value || !dbIn.value.trim() || !chosen.size || !outF.get() || !!cols.error;
       missingHint.textContent = miss.length ? `Para conferir, falta: ${miss.join(', ')}.` : '';
@@ -369,9 +374,9 @@
     const auth = h('input', { type: 'checkbox' });
     function drawPlan() {
       const p = LV.plan;
-      if (!p) { planHost.replaceChildren(h('p', { class: 'muted' }, 'Clique em “Conferir” para ver o que será feito. A conferência só lê a base e conta as linhas no RM (uma consulta temporária de contagem por tabela, uma por vez, criada e apagada). Nada é gravado na base nem fica no RM.')); return; }
+      if (!p) { fill(planHost, h('p', { class: 'muted' }, 'Clique em “Conferir” para ver o que será feito. A conferência só lê a base e conta as linhas no RM (uma consulta temporária de contagem por tabela, uma por vez, criada e apagada). Nada é gravado na base nem fica no RM.')); return; }
       auth.checked = false;
-      planHost.replaceChildren(
+      fill(planHost, 
         h('dl', { class: 'lv-kv' },
           h('dt', null, 'RM'), h('dd', null, h('span', { class: 'mono' }, p.rm.url), h('span', { class: 'muted' }, ` · usuário ${p.rm.user} · ${N(p.rm.consultas)} consulta(s) ZMV.* já no RM`)),
           h('dt', null, 'Base'), h('dd', null, `${p.target.connectionName} · ${p.target.server} · `, h('b', null, p.target.database), h('span', { class: 'muted' }, ` · login ${p.target.login} `), pill(p.target.env === 'prod' ? 'prod' : p.target.env === 'local' ? 'local' : 'soon', p.target.env || '—')),
@@ -582,14 +587,14 @@
             h('td', null, pill(cls, name), h('div', { class: 'lv-sub' }, detailOf(e.status)))); })))));
     }
     function drawJob() {
-      const j = LV.job; if (!j) { jobHost.replaceChildren(); return; }
+      const j = LV.job; if (!j) { fill(jobHost, ); return; }
       const pct = j.total ? (100 * j.done) / j.total : 0;
       const label = { precheck: 'Conferência (contagem no RM, uma tabela por vez)', execute: 'Extração e validação', validate: 'Validação (só leitura)', complement: 'Complemento' }[j.kind];
       const st = { running: pill('soon', 'Em andamento'), done: pill('ok', 'Concluído'), error: pill('overdue', 'Erro'), cancelled: pill('soon', 'Cancelado') }[j.status];
       const res = j.result || {};
       const secs = j.startedAt && j.updatedAt ? Math.max(0, Math.round((j.updatedAt - j.startedAt) / 1000)) : null;
       const dur = secs === null ? null : secs < 60 ? `${secs} s` : `${Math.floor(secs / 60)} min ${String(secs % 60).padStart(2, '0')} s`;
-      jobHost.replaceChildren(h('div', { class: 'card lv-job' },
+      fill(jobHost, h('div', { class: 'card lv-job' },
         h('div', { class: 'lv-job-head' }, h('h2', null, label), st, dur && j.status !== 'running' ? h('span', { class: 'muted small' }, dur) : null, h('span', { class: 'grow' }),
           j.status === 'running' ? h('button', { class: 'btn ghost sm', onclick: () => api('POST', `${BASE}/jobs/${j.id}/cancel`).catch(fail) }, 'Cancelar') : null),
         j.status === 'running' ? h('div', null, h('div', { class: 'progress' }, h('div', { style: `width:${pct}%` })), h('div', { class: 'muted small' }, j.current || '…')) : null,

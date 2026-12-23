@@ -276,10 +276,11 @@ async function validateFolha(req, it, coligadas, canPause = false) {
   const nOut = b.outColumns.length;
   const int = (x) => (x === null || x === undefined ? null : Number(x));
   // Escopo da migração: linhas do cliente saem de FALTA/DIVERGE (e do TXT) e vão para DO_CLIENTE_<tabela>.csv, com o motivo.
-  const cli = { falta: 0, diverge: 0 }; const cliBy = new Map(); const clienteCsv = path.join(it.dir, `DO_CLIENTE_${label}.csv`);
+  const cli = { falta: 0, diverge: 0 }; const cliBy = new Map(); const cliFaltaBy = new Map(); const clienteCsv = path.join(it.dir, `DO_CLIENTE_${label}.csv`);
   const csinks = new Map(); // separado dos outros: fica aberto entre as duas consultas
   const toClient = (kind, col, cells) => {
     cli[kind]++; cliBy.set(col, (cliBy.get(col) || 0) + 1);
+    if (kind === 'falta') cliFaltaBy.set(col, (cliFaltaBy.get(col) || 0) + 1);
     if (!csinks.has('cli')) { const s = fs.createWriteStream(clienteCsv); s.write(csvHead(['SITUACAO', ...b.outColumns, ...b.divColumns])); csinks.set('cli', s); }
     const why = kind === 'falta' ? 'Não está no RM, e a pessoa tem lançamento do cliente no mesmo mês' : 'Está no RM com outro valor, em linha do cliente';
     const blank = kind === 'falta' ? b.divColumns.map(() => null) : [];
@@ -415,14 +416,18 @@ async function validateFolha(req, it, coligadas, canPause = false) {
   }
 
   const order = coligadas && coligadas.length ? coligadas : [...cargaBy.keys()].filter((c) => c !== null).sort((x, y) => x - y);
-  const byColigada = order.map((c) => { const fa = faltaBy.get(c) || 0; const dv = divBy.get(c) || 0; return { coligada: c, carga: cargaBy.get(c) || 0, missing: fa + dv, falta: fa, diverge: dv, ...(b.owner ? { cliente: cliBy.get(c) || 0 } : {}) }; });
+  // NO RM = linha da carga cuja chave existe no RM (igual ou com outro valor): DIVERGE não tira a linha do RM, só pede conferência.
+  // BASE da % = carga sem a FALTA do cliente (a divergência do cliente está no RM e conta como no RM). % = NO RM / BASE.
+  const presence = (carga, fa, cf) => ({ base: carga - cf, inRm: carga - cf - fa });
+  const byColigada = order.map((c) => { const fa = faltaBy.get(c) || 0; const dv = divBy.get(c) || 0; const cg = cargaBy.get(c) || 0;
+    return { coligada: c, carga: cg, missing: fa + dv, falta: fa, diverge: dv, ...presence(cg, fa, cliFaltaBy.get(c) || 0), ...(b.owner ? { cliente: cliBy.get(c) || 0 } : {}) }; });
   const warnings = [...b.warnings];
   if (b.txt.pending && faltaRows) warnings.push(`TXT não gerado: ${b.txt.pending}`);
   if (noColigada) warnings.push(`${noColigada} linha(s) FALTA sem coligada numérica na carga: ficaram só no CSV`);
   if (enclosed) warnings.push(`${enclosed} campo(s) com ";" ou aspas: foram entre aspas no TXT (confira o layout antes de importar)`);
   if (dupKeys) warnings.push(`${dupKeys} linha(s) da carga com a chave repetida (${b.keyCols.join(' + ')}): o RM guarda uma só`);
   if (dateFix && dateFix.dupKeys) warnings.push(`${dateFix.dupKeys} chave(s) repetida(s) na ${dateFix.table}: valeu uma das linhas — confira a tabela de ajuste`);
-  return { ...base, carga, cargaTotal, excluded, dupKeys, falta: faltaRows, diverge: divergeRows, missing: faltaRows + divergeRows,
+  return { ...base, carga, cargaTotal, excluded, dupKeys, falta: faltaRows, diverge: divergeRows, missing: faltaRows + divergeRows, ...presence(carga, faltaRows, cli.falta),
     ...(b.owner ? { cliente: cli.falta + cli.diverge, clienteFalta: cli.falta, clienteDiverge: cli.diverge } : {}),
     scoped: b.scoped, rmEmpty: !!it.rmEmpty, byColigada, keyCols: b.keyCols, compared: b.compared, notes: b.notes, warnings,
     ...(dateFix ? { dateFix } : {}), ...(checks ? { checks } : {}), ...(fv ? { fv } : {}),

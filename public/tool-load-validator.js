@@ -152,7 +152,7 @@
         sync();
         fill(scHost, ...[h('div', { class: 'lv-rule-head' }, h('span', { class: 'lv-strong' }, 'Escopo da migração'), h('span', { class: 'muted small' }, 'separa o que o cliente lançou no RM depois da carga')),
           ...rowsOf, scope.length < 4 ? h('button', { class: 'lv-link', type: 'button', onclick: () => { scope.push({ field: 'RECCREATEDBY', op: 'em', values: '' }); drawScope(); } }, scope.length ? '+ condição…' : '+ definir quem fez a migração…') : null, prev,
-          scope.length ? h('p', { class: 'muted small' }, 'Diferença em linha de outro usuário, e falta de quem tem lançamento de outro usuário no mesmo mês, viram “Do cliente”: aparecem à parte e não entram na % nem no TXT. Linha sem usuário gravado continua contando. Ao ligar o escopo ou usar um campo novo, extraia do RM de novo; trocar só o valor não exige nova extração. Salve as regras antes de validar.') : null].filter(Boolean));
+          scope.length ? h('p', { class: 'muted small' }, 'Diferença em linha de outro usuário, e falta de quem tem lançamento de outro usuário no mesmo mês, viram “Do cliente”: aparecem à parte; a falta do cliente fica fora da % e do TXT. Linha sem usuário gravado continua contando. Ao ligar o escopo ou usar um campo novo, extraia do RM de novo; trocar só o valor não exige nova extração. Salve as regras antes de validar.') : null].filter(Boolean));
       };
       drawScope();
       const list = sys.model.map((t) => {
@@ -422,10 +422,13 @@
     const copyText = (text, msg) => navigator.clipboard.writeText(text).then(() => toast(msg, 'ok'), fail);
     const pctOf = (carga, missing) => (carga ? (100 * (carga - missing)) / carga : null);
     // faixas: 100% = ok · 50%–99,9% = parcial · abaixo de 50% = crítico
-    const tone = (p) => (p === null ? 'none' : p >= 99.95 ? 'ok' : p >= 50 ? 'warn' : 'bad');
+    const tone = (p, diverge) => (p === null ? 'none' : p >= 99.95 ? (diverge ? 'warn' : 'ok') : p >= 50 ? 'warn' : 'bad');
+    // Folha: NO RM = chave existe no RM (DIVERGE está no RM); % = NO RM / base (carga sem a falta do cliente). Resultado antigo (sem inRm): conta de antes.
+    const inRmOf = (x) => (x.inRm !== undefined ? x.inRm : (x.carga || 0) - (x.missing || 0) - (x.cliente || 0));
+    const pctFolha = (x) => (x.inRm !== undefined ? pctOf(x.base, x.base - x.inRm) : pctOf((x.carga || 0) - (x.cliente || 0), x.missing || 0));
     const fmtPct = (p) => (p === null ? '—' : `${p.toFixed(1).replace('.', ',')}%`);
     // barra do "% no RM": verde = tudo subiu, laranja = parcial, vermelho = nada subiu
-    const meter = (p, title) => h('div', { class: `lv-meter ${tone(p)}`, title: title || null },
+    const meter = (p, title, diverge) => h('div', { class: `lv-meter ${tone(p, diverge)}`, title: title || (p !== null && p >= 99.95 && diverge ? `${N(diverge)} diverge: conferir` : null) },
       h('span', { class: 'lv-meter-bar' }, h('span', { style: `width:${p === null ? 0 : Math.max(0, Math.min(100, p))}%` })), h('span', { class: 'lv-meter-val' }, fmtPct(p)));
     // situação curta da extração (o texto completo vai como detalhe, quebrando linha)
     const extState = (e) => e.state || (e.status.startsWith('gravada') ? 'ok' : /SEM LINHAS|NÃO SUBSTITUÍDA/.test(e.status) ? 'empty' : /cancelad/i.test(e.status) ? 'cancelled' : 'error');
@@ -437,7 +440,11 @@
       const done = val.filter((v) => !v.error);
       const carga = done.reduce((s, v) => s + (v.carga || 0), 0); const miss = done.reduce((s, v) => s + (v.missing || 0), 0);
       const scoped = done.some((v) => v.cliente !== undefined); const cli = done.reduce((s, v) => s + (v.cliente || 0), 0);
-      const p = pctOf(carga - cli, miss);
+      const fo0 = done.filter((v) => v.folha);
+      const p = fo0.length && fo0.length === done.length
+        ? pctOf(fo0.reduce((s, v) => s + (v.inRm !== undefined ? v.base : (v.carga || 0) - (v.cliente || 0)), 0), fo0.reduce((s, v) => s + (v.inRm !== undefined ? v.base - v.inRm : v.missing || 0), 0))
+        : pctOf(carga - cli, miss);
+      const dvAll = fo0.reduce((s, v) => s + (v.diverge || 0), 0);
       const count = (st) => ext.filter((e) => extState(e) === st).length;
       const card = (label, value, sub, cls) => h('div', { class: `lv-kpi ${cls || ''}` }, h('span', { class: 'lv-kpi-label' }, label), h('span', { class: 'lv-kpi-value' }, value), sub ? h('span', { class: 'lv-kpi-sub' }, sub) : null);
       const cards = [];
@@ -448,8 +455,8 @@
         cards.push(card('Carga comparada', N(carga), `${done.length} de ${val.length} validação(ões)`));
         cards.push(card('Falta no RM', N(fa), fa ? 'vai no TXT complementar' : 'nenhuma chave faltando', fa ? 'bad' : 'ok'));
         cards.push(card('Diverge', N(dv), dv ? 'no RM com outro valor: conferir' : 'nenhum valor diferente', dv ? 'warn' : 'ok'));
-        if (scoped) cards.push(card('Do cliente', N(cli), cli ? 'fora da % e do TXT' : 'nenhuma diferença do cliente'));
-        cards.push(h('div', { class: `lv-kpi ${tone(p)}` }, h('span', { class: 'lv-kpi-label' }, scoped ? 'Migração no RM' : 'No RM'), h('span', { class: 'lv-kpi-value' }, fmtPct(p)), meter(p)));
+        if (scoped) cards.push(card('Do cliente', N(cli), cli ? 'falta do cliente fora da % e do TXT' : 'nenhuma diferença do cliente'));
+        cards.push(h('div', { class: `lv-kpi ${tone(p, dvAll)}` }, h('span', { class: 'lv-kpi-label' }, scoped ? 'Migração no RM' : 'No RM'), h('span', { class: 'lv-kpi-value' }, fmtPct(p)), meter(p, null, dvAll)));
       } else if (val.length) {
         cards.push(card('Carga comparada', N(carga), `${done.length} de ${val.length} validação(ões)`));
         cards.push(card('Não subiu', N(miss), miss ? 'linhas da carga fora do RM' : 'tudo da carga está no RM', miss ? 'bad' : 'ok'));
@@ -460,7 +467,7 @@
     }
 
     // filtro da lista de validações (fica entre redesenhos)
-    const VFILTERS = [['all', 'Todas'], ['pend', 'Com pendência'], ['ok', '100% no RM'], ['skip', 'Não validadas']];
+    const VFILTERS = [['all', 'Todas'], ['pend', 'Com pendência'], ['ok', 'Sem pendência'], ['skip', 'Não validadas']];
     const vMatch = (v, f) => (f === 'all' ? true : f === 'skip' ? !!v.error : f === 'ok' ? !v.error && !v.missing : !v.error && v.missing > 0);
     // origem da carga só quando foge do padrão ZMIGRA_<tabela> (ex.: ZPESSOA, ZMIGRA_SPESSOA_SALUNO, SNOTAETAPA (FALTAS…))
     const srcLine = (v) => (v.source && v.source !== `ZMIGRA_${v.label}` ? h('div', { class: 'lv-sub' }, 'carga: ', h('span', { class: 'mono' }, v.source)) : null);
@@ -507,14 +514,14 @@
         h('div', { class: 'lv-block-head' }, h('h3', null, 'Validação: carga × RM'), chips, zipBtn),
         rows.length ? h('div', { class: 'lv-tablewrap' }, h('table', { class: 'lv-table' },
           h('thead', null, h('tr', null, h('th', null, 'Tabela'), h('th', { class: 'num' }, 'Carga'), h('th', { class: 'num' }, 'No RM'),
-            ...(isF ? [h('th', { class: 'num', title: 'Chave não existe no RM: vai no TXT complementar' }, 'Falta'), h('th', { class: 'num', title: 'Chave existe no RM com outro valor: conferir (CSV)' }, 'Diverge'), ...(scoped ? [h('th', { class: 'num', title: 'Diferença explicada por lançamento do cliente no RM: fora da % e do TXT' }, 'Do cliente')] : [])] : [h('th', { class: 'num' }, 'Não subiu')]),
-            h('th', { class: 'lv-col-meter', title: scoped ? 'Sobre a carga sem as linhas do cliente' : null }, '% no RM'), isF ? h('th', null, 'Baixar') : null)),
+            ...(isF ? [h('th', { class: 'num', title: 'Chave não existe no RM: vai no TXT complementar' }, 'Falta'), h('th', { class: 'num', title: 'Chave existe no RM com outro valor: conferir (CSV)' }, 'Diverge'), ...(scoped ? [h('th', { class: 'num', title: 'Diferença explicada por lançamento do cliente no RM: a falta do cliente fica fora da % e do TXT' }, 'Do cliente')] : [])] : [h('th', { class: 'num' }, 'Não subiu')]),
+            h('th', { class: 'lv-col-meter', title: isF ? 'Linhas da carga com a chave no RM (Diverge conta: está no RM). Laranja em 100% = tem divergência para conferir' : scoped ? 'Sobre a carga sem as linhas do cliente' : null }, '% no RM'), isF ? h('th', null, 'Baixar') : null)),
           h('tbody', null, rows))) : h('p', { class: 'muted' }, 'Nenhuma validação neste filtro.'));
     }
     // Linha da Folha: Falta (TXT) e Diverge (planilha) separados; avisos e regras num selo discreto; coligadas recolhidas.
     function folhaRow(v, scoped) {
       const cell = (x) => (scoped ? [h('td', { class: 'num', title: x.clienteFalta !== undefined ? `${N(x.clienteFalta)} falta(s) e ${N(x.clienteDiverge)} divergência(s) explicadas por lançamento do cliente` : null }, x.cliente === undefined ? '—' : h('span', { class: 'muted' }, N(x.cliente)))] : []);
-      const p = pctOf(v.carga - (v.cliente || 0), v.missing);
+      const p = pctFolha(v);
       const byC = (v.byColigada || []).filter(Boolean);
       const multi = byC.length > 1; const key = v.label; const open = LV.vopen.has(key);
       const jobId = LV.job && LV.job.id; const dl = v.dl || {};
@@ -538,7 +545,7 @@
       ].filter(Boolean);
       const info = [...(v.warnings || []), ...(v.notes || [])];
       const toggle = multi ? h('button', { class: 'lv-toggle', 'aria-expanded': String(open), onclick: () => { if (open) LV.vopen.delete(key); else LV.vopen.add(key); drawJob(); } }, `${open ? '▾' : '▸'} ${byC.length} coligadas`) : null;
-      const out = [h('tr', { class: `lv-row ${tone(p)}` },
+      const out = [h('tr', { class: `lv-row ${tone(p, v.diverge)}` },
         h('td', null, h('span', { class: 'mono lv-strong' }, v.label), srcLine(v),
           v.rmEmpty || (v.rules || []).length || info.length || v.excluded || v.dateFix || v.checks || v.fv ? h('div', { class: 'lv-tags' },
             v.rmEmpty ? h('span', { class: 'lv-tag bad', title: 'O RM não tem linhas desta tabela nas coligadas escolhidas: toda a carga delas é FALTA' }, 'RM sem linhas') : null,
@@ -556,21 +563,21 @@
             `fórmula: ${N(v.fv.rows)}`) : null) : null,
           toggle || v.sqlText ? h('div', { class: 'lv-row-acts' }, toggle,
             v.sqlText ? h('button', { class: 'lv-toggle', title: 'Copia as consultas FALTA e DIVERGE desta execução (USE do banco + coligadas + regras), para rodar no SSMS', onclick: () => copyText(v.sqlText, `SQL de ${v.label} copiado: cole no SSMS.`) }, '⧉ Copiar SQL') : null) : null),
-        h('td', { class: 'num' }, N(v.carga)), h('td', { class: 'num' }, N((v.carga || 0) - (v.missing || 0) - (v.cliente || 0))),
+        h('td', { class: 'num' }, N(v.carga)), h('td', { class: 'num', title: 'Chave existe no RM (igual ou com outro valor)' }, N(inRmOf(v))),
         h('td', { class: 'num' }, v.falta ? h('span', { class: 'lv-bad-n' }, N(v.falta)) : '0'),
         h('td', { class: 'num' }, v.diverge ? h('span', { class: 'lv-warn-n' }, N(v.diverge)) : '0'),
         ...cell(v),
-        h('td', null, meter(p)),
+        h('td', null, meter(p, null, v.diverge)),
         h('td', { class: 'lv-dl' }, btns.length ? btns : h('span', { class: 'muted' }, '—')))];
       if (multi && open) for (const b of byC) {
-        const bp = pctOf(b.carga - (b.cliente || 0), b.missing);
+        const bp = pctFolha(b);
         out.push(h('tr', { class: `lv-row-sub${b.carga ? '' : ' off'}` },
           h('td', null, `coligada ${b.coligada}`, b.carga ? null : h('span', { class: 'lv-sub' }, ' · sem carga')),
-          h('td', { class: 'num' }, N(b.carga)), h('td', { class: 'num' }, N(b.carga - b.missing - (b.cliente || 0))),
+          h('td', { class: 'num' }, N(b.carga)), h('td', { class: 'num' }, N(inRmOf(b))),
           h('td', { class: 'num' }, b.falta ? h('span', { class: 'lv-bad-n' }, N(b.falta)) : '0'),
           h('td', { class: 'num' }, b.diverge ? h('span', { class: 'lv-warn-n' }, N(b.diverge)) : '0'),
           ...cell(b),
-          h('td', null, b.carga ? meter(bp) : h('span', { class: 'muted' }, '—')), h('td')));
+          h('td', null, b.carga ? meter(bp, null, b.diverge) : h('span', { class: 'muted' }, '—')), h('td')));
       }
       return out;
     }

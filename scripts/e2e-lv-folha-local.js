@@ -16,7 +16,7 @@ const SQLM = require('../src/tools/load-validator/sql');
 const F = require('../src/tools/load-validator/folha');
 const ExcelJS = require('exceljs');
 // aba da planilha → texto como o CSV (cabeçalho + linhas, células separadas por ';', CRLF), para as conferências
-async function sheet(file, name = 'Diverge') {
+async function sheet(file, name = 'Linhas completas') {
   const wb = new ExcelJS.Workbook(); await wb.xlsx.readFile(file);
   const ws = wb.getWorksheet(name); if (!ws) return null;
   const out = []; ws.eachRow((row) => out.push(Array.from(row.values).slice(1).map((v) => (v === null || v === undefined ? '' : String(v))).join(';')));
@@ -90,6 +90,16 @@ function values(f, r, coligada, bump = false) {
       const div = await sheet(v.files.diverge);
       assert.match(div, /CAMPOS DIVERGENTES/, v.label);
       assert.equal(await sheet(v.files.diverge, 'Fórmula Visual'), null, 'sem campo marcado: sem aba de fórmula');
+      { // Resumo (título + explicação + campo × coligada) e Divergências (uma linha por campo: carga × RM)
+        const wb = new ExcelJS.Workbook(); await wb.xlsx.readFile(v.files.diverge);
+        assert.deepEqual(wb.worksheets.map((w) => w.name).slice(0, 3), ['Resumo', 'Divergências', 'Linhas completas'], v.label);
+        const res = await sheet(v.files.diverge, 'Resumo'); const det = (await sheet(v.files.diverge, 'Divergências')).split('\r\n');
+        assert.match(res, /CAMPO NO RM;COLUNA NA CARGA;LINHAS;COLIGADA 1;CORRIGE NO RM;EXEMPLO/, `${v.label}\n${res}`);
+        assert.ok(det[0].startsWith('CODCOLIGADA;') && det[0].endsWith(';CAMPO;NA CARGA;NO RM;CORRIGE NO RM'), det[0]);
+        assert.ok(det.length >= 2 && det.slice(1).every((l) => l.startsWith('1;')), `${v.label}\n${det.join('\n')}`);
+        const linhas = Number((res.split('\r\n').find((l) => /^\w+;[^;]*;\d+;/.test(l)) || '').split(';')[2]);
+        assert.ok(linhas >= 1, `${v.label}: contagem no resumo\n${res}`);
+      }
       assert.equal(div.trim().split('\r\n').length, 2, `${v.label}: cabeçalho + 1 linha`);
     }
     // coligadas 1 e 3: a 3 não está no RM (100% FALTA), um TXT por coligada

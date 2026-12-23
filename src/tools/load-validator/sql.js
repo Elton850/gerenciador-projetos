@@ -313,7 +313,15 @@ async function validateFolha(req, it, coligadas, canPause = false) {
   // RM", aba "Fórmula Visual" só com as linhas que têm fórmula. As linhas passam por arquivos temporários (a planilha é gravada em
   // fluxo depois da leitura) que são apagados no fim.
   const divBy = new Map(); let divergeRows = 0; const divergeXlsx = path.join(it.dir, `DIVERGE_${label}.xlsx`);
-  const divTmp = path.join(it.dir, `.DIVERGE_${label}.tmp`); const fvTmp = path.join(it.dir, `.FORMULA_${label}.tmp`);
+  const divTmp = path.join(it.dir, `.DIVERGE_${label}.tmp`); const fvTmp = path.join(it.dir, `.FORMULA_${label}.tmp`); const detTmp = path.join(it.dir, `.CAMPOS_${label}.tmp`);
+  // Resumo e aba "Divergências": uma linha por campo divergente (chave, campo, valor na carga, valor no RM), com data legível
+  const br = (kind, v) => {
+    if (v === null || v === undefined || String(v).trim() === '') return '(vazio)';
+    const s = String(v).trim();
+    if (kind === 'date') { let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/); if (m) return `${m[3]}/${m[2]}/${m[1]}`; m = s.match(/^(\d{2})(\d{2})(\d{4})$/); if (m) return `${m[1]}/${m[2]}/${m[3]}`; }
+    return s;
+  };
+  const dm = b.divMap || { keys: [], fields: [], fv: [] }; let ix = null; const byField = new Map(); const cols = new Set();
   // Fórmula Visual (campos marcados "corrigir no RM"): coluna FORMULA_VISUAL no fim do DIVERGE, um UPDATE por linha. Só texto: nada
   // roda no RM. Linhas do cliente (escopo) não ganham fórmula.
   const fv = b.fv ? { db: b.fv.db, fields: b.fv.fields.map((f) => f.rm), rows: 0, skipped: 0, byColigada: new Map() } : null;
@@ -327,6 +335,19 @@ async function validateFolha(req, it, coligadas, canPause = false) {
       divergeRows++;
       divBy.set(col, (divBy.get(col) || 0) + 1);
       const cells = r.slice(0, iCol);
+      if (!ix) {
+        const at = (n) => (n ? head.indexOf(n) : -1);
+        const nome = dm.fields.find((f) => f.rm === 'NOME');
+        ix = { keys: dm.keys.filter((k) => k.rm !== 'CODCOLIGADA').map((k) => at(k.src)), nome: nome ? at(nome.src) : -1,
+          fields: new Map(dm.fields.map((f, i) => [f.rm, { ...f, ci: at(f.src), ri: nOut + 1 + i }])) };
+      }
+      cols.add(col);
+      for (const rm of String(r[nOut] || '').split(/\s+/).filter(Boolean)) {
+        const f = ix.fields.get(rm); if (!f) continue;
+        const z = br(f.kind, f.ci >= 0 ? r[f.ci] : null); const w = br(f.kind, r[f.ri]); const mark = dm.fv.includes(rm) ? 'sim' : '';
+        const st = byField.get(rm) || { f, n: 0, by: new Map(), ex: null }; st.n++; st.by.set(col, (st.by.get(col) || 0) + 1); if (!st.ex) st.ex = `${z} → ${w}`; byField.set(rm, st);
+        sink('det', detTmp).write(`${JSON.stringify([col, ...ix.keys.map((i) => (i >= 0 ? r[i] : null)), ...(ix.nome >= 0 ? [r[ix.nome]] : []), rm, z, w, mark])}\n`);
+      }
       if (fv) {
         const keys = r.slice(fvAt, fvAt + nk);
         const st = F.fvStatement(b.fv, { keys, now: r.slice(fvAt + nk, fvAt + nk + nf), want: r.slice(fvAt + nk + nf, fvAt + nk + 2 * nf), diff: new Set(String(r[nOut] || '').split(/\s+/)) });
@@ -338,10 +359,25 @@ async function validateFolha(req, it, coligadas, canPause = false) {
     await closeAll(sinks); sinks.clear();
     try {
       if (divergeRows) {
-        await X.writeSheets(divergeXlsx, [{ name: 'Diverge', head, rowsFile: divTmp },
-          ...(fv && fvLines ? [{ name: 'Fórmula Visual', head: [...b.fv.keys.map((k) => k.rm), 'CAMPOS DIVERGENTES', 'FORMULA_VISUAL'], rowsFile: fvTmp, widths: [...b.fv.keys.map(() => 12), 28, 160] }] : [])]);
+        const cl = [...cols].sort((x, y) => x - y);
+        const kh = dm.keys.filter((k) => k.rm !== 'CODCOLIGADA').map((k) => k.rm); const hasNome = !!(ix && ix.nome >= 0);
+        const fields = [...byField.values()].sort((x, y) => y.n - x.n || x.f.rm.localeCompare(y.f.rm));
+        const when = new Date(); const pad = (v) => String(v).padStart(2, '0');
+        await X.writeSheets(divergeXlsx, [
+          { name: 'Resumo', title: `DIVERGE ${label} — o que está diferente entre a carga e o RM`, tabColor: 'FF002233', zebra: true, bold: [0],
+            info: [`Gerado em ${pad(when.getDate())}/${pad(when.getMonth() + 1)}/${when.getFullYear()} ${pad(when.getHours())}:${pad(when.getMinutes())} · ${divergeRows.toLocaleString('pt-BR')} linha(s) com a chave no RM e outro valor (uma linha pode divergir em mais de um campo)`,
+              'Cada campo abaixo: quantas linhas divergem e em quais coligadas. A aba “Divergências” mostra uma linha por campo, com o valor da carga e o do RM lado a lado; “Linhas completas” traz a linha inteira da carga.',
+              ...(fv ? ['Campos com “corrige no RM = sim” têm o UPDATE pronto na aba “Fórmula Visual”. Os demais: conferir se o certo é o RM ou a carga (e então ajustar o script).'] : [])],
+            head: ['CAMPO NO RM', 'COLUNA NA CARGA', 'LINHAS', ...cl.map((c) => `COLIGADA ${c}`), 'CORRIGE NO RM', 'EXEMPLO (carga → RM)'],
+            widths: [24, 34, 10, ...cl.map(() => 13), 15, 48],
+            rows: fields.map((s) => [s.f.rm, s.f.src || '', s.n, ...cl.map((c) => s.by.get(c) || 0), dm.fv.includes(s.f.rm) ? 'sim' : '', s.ex]) },
+          { name: 'Divergências', tabColor: 'FFFF8900', zebra: true, bold: [1 + kh.length + (hasNome ? 1 : 0)],
+            head: ['CODCOLIGADA', ...kh, ...(hasNome ? ['NOME'] : []), 'CAMPO', 'NA CARGA', 'NO RM', 'CORRIGE NO RM'],
+            widths: [13, ...kh.map(() => 14), ...(hasNome ? [36] : []), 24, 28, 28, 15], rowsFile: detTmp },
+          { name: 'Linhas completas', head, rowsFile: divTmp, plain: true, tabColor: 'FF5B6B7C' },
+          ...(fv && fvLines ? [{ name: 'Fórmula Visual', tabColor: 'FF00DBFF', head: [...b.fv.keys.map((k) => k.rm), 'CAMPOS DIVERGENTES', 'FORMULA_VISUAL'], rowsFile: fvTmp, widths: [...b.fv.keys.map(() => 12), 28, 160] }] : [])]);
       }
-    } finally { for (const f of [divTmp, fvTmp]) fs.rmSync(f, { force: true }); }
+    } finally { for (const f of [divTmp, fvTmp, detTmp]) fs.rmSync(f, { force: true }); }
   }
   if (fv) fv.byColigada = [...fv.byColigada].sort((x, y) => x[0] - y[0]).map(([coligada, rows]) => ({ coligada, rows }));
   await closeAll(sinks); await closeAll(csinks); sinks.clear();
